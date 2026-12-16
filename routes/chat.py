@@ -4,10 +4,11 @@ import json
 import logging
 import threading
 
-from flask import Blueprint, Response, jsonify, request, stream_with_context
+from flask import Blueprint, Response, jsonify, stream_with_context
 
 import db
 from utils.auth import load_owned_session, owned_session
+from utils.json_safe import parse_json_request
 from utils.limiter import chat_limit, limiter
 
 log = logging.getLogger(__name__)
@@ -40,8 +41,8 @@ def _sse(data: dict, event: str | None = None) -> str:
 @chat_bp.route("/chat", methods=["POST"])
 @limiter.limit(chat_limit)
 def chat():
-    payload = request.get_json(silent=True) or {}
-    if not isinstance(payload, dict) or not isinstance(payload.get("message"), str):
+    payload = parse_json_request()
+    if not isinstance(payload.get("message"), str):
         return jsonify({"error": "bad_request", "message": "A text message is required"}), 400
     message = payload["message"].strip()
     mode = str(payload.get("mode") or "simple")

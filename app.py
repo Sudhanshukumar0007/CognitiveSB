@@ -52,7 +52,7 @@ def _register_error_handlers(app: Flask) -> None:
         name = (exc.name or "error").lower().replace(" ", "_")
         message = exc.description if code < 500 else "Internal server error"
         if code == 413:
-            message = f"File too large (max {get_settings().max_upload_mb} MB)"
+            message = f"File too large (max {get_settings().max_upload_bytes / 1048576:g} MB)"
         return jsonify({"error": name, "message": message, "request_id": request_id_var.get()}), code
 
     @app.errorhandler(QueueUnavailable)
@@ -141,4 +141,4 @@ def create_app() -> Flask:
 
 
 if __name__ == "__main__":
-    create_app().run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    create_app().run(host="127.0.0.1", port=5000, debug=get_settings().debug, threaded=True)

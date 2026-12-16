@@ -19,6 +19,7 @@ import db
 from celery_app import celery
 from config import get_settings
 from llm.errors import is_transient
+from utils.validation import validate_extracted_text
 
 log = logging.getLogger(__name__)
 
@@ -51,8 +52,9 @@ def _require_ready_text(session_id: str) -> tuple[dict, str]:
     if session is None:
         raise KeyError(f"session {session_id} not found")
     full_text = (session.get("full_text") or "").strip()
-    if not full_text:
-        raise ValueError("This session has no extracted text yet")
+    valid, error = validate_extracted_text(full_text)
+    if not valid:
+        raise ValueError(error)
     return session, full_text
 
 

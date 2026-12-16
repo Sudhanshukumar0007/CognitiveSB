@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify
 
 import db
 from routes.common import start_generation
 from utils.auth import load_owned_session, owned_session
+from utils.json_safe import parse_json_request
 from utils.limiter import generate_limit, limiter
+from utils.validation import validate_flashcard_rating
 
 flashcards_bp = Blueprint("flashcards", __name__)
 
@@ -53,22 +55,12 @@ def sm2(easiness: float, interval: int, repetitions: int, quality: int) -> tuple
     return easiness, interval, repetitions, next_review
 
 
-def _int_in_range(value, low: int, high: int) -> int | None:
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if low <= number <= high else None
-
-
 @flashcards_bp.route("/flashcards/rate", methods=["POST"])
 def rate_flashcard():
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify({"error": "bad_request", "message": "Expected a JSON object"}), 400
+    data = parse_json_request()
     card_id = data.get("card_id")
-    mastery = _int_in_range(data.get("mastery", 1), 0, 5)
-    quality = _int_in_range(data.get("quality", mastery), 0, 5)
+    mastery, _ = validate_flashcard_rating(data.get("mastery", 1), "mastery")
+    quality, _ = validate_flashcard_rating(data.get("quality", mastery), "quality")
     if not isinstance(card_id, str) or mastery is None or quality is None:
         return jsonify({"error": "bad_request", "message": "card_id and mastery (0-5) are required"}), 400
 

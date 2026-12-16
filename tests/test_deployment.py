@@ -105,3 +105,27 @@ def test_keyword_mode_scoped_and_ranked_without_model(client, monkeypatch):
 def test_non_object_request_is_a_client_error(client, path):
     response = client.post(path, json=["unexpected"], headers=auth(USER))
     assert response.status_code == 400
+
+
+def test_legacy_config_aliases_and_debug_disabled_in_production(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DEBUG", "true")
+    monkeypatch.delenv("MAX_UPLOAD_MB", raising=False)
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    monkeypatch.setenv("MAX_UPLOAD_SIZE", "1234567")
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://study.example.com")
+    settings = _load()
+    assert not settings.debug
+    assert settings.cors_origins == ["https://study.example.com"]
+    assert settings.max_upload_bytes == 1234567
+    monkeypatch.setenv("MAX_UPLOAD_MB", "3")
+    assert _load().max_upload_bytes == 3 * 1024 * 1024
+
+
+def test_malformed_quiz_request_cannot_enqueue_defaults(client):
+    sid = upload_text(client, USER)
+    for body in ("[]", "null", "false", "{"):
+        response = client.post(
+            f"/api/quiz/generate/{sid}", data=body, content_type="application/json", headers=auth(USER)
+        )
+        assert response.status_code == 400

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify
 
 import db
 from agents.prompts import grading_prompt
@@ -10,7 +10,9 @@ from agents.schemas import Grade
 from llm.generator import Generator, LLMOutputError
 from routes.common import start_generation
 from utils.auth import load_owned_session, owned_session
+from utils.json_safe import parse_json_request
 from utils.limiter import generate_limit, limiter
+from utils.validation import validate_quiz_count
 
 log = logging.getLogger(__name__)
 quiz_bp = Blueprint("quiz", __name__)
@@ -32,27 +34,21 @@ def get_quiz(session):
 def generate_quiz(session):
     from tasks import generate_quiz_task
 
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify({"error": "bad_request", "message": "Expected a JSON object"}), 400
+    data = parse_json_request()
     # SEC-07: whitelist / clamp everything that reaches the prompt or drives cost.
     difficulty = str(data.get("difficulty", "medium")).lower()
     if difficulty not in DIFFICULTIES:
         return jsonify({"error": "bad_request", "message": "difficulty must be easy, medium or hard"}), 400
-    try:
-        count = int(data.get("count", 5))
-    except (TypeError, ValueError, OverflowError):
-        return jsonify({"error": "bad_request", "message": "count must be a number"}), 400
-    count = max(1, min(MAX_QUESTIONS, count))
+    count, error = validate_quiz_count(data.get("count"), maximum=MAX_QUESTIONS)
+    if error:
+        return jsonify({"error": "bad_request", "message": error}), 400
     return start_generation(generate_quiz_task, session, "quiz", difficulty=difficulty, count=count)
 
 
 @quiz_bp.route("/quiz/grade", methods=["POST"])
 @limiter.limit(generate_limit)
 def grade_answer():
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify({"error": "bad_request", "message": "Expected a JSON object"}), 400
+    data = parse_json_request()
     session, err = load_owned_session(data.get("session_id"))
     if err:
         return err

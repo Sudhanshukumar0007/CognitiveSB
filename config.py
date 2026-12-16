@@ -84,6 +84,8 @@ class Settings:
     upload_dir: str
     vector_store_dir: str
     max_upload_mb: int
+    legacy_upload_bytes: int | None = None
+    debug: bool = False
 
     cors_origins: list[str] = field(default_factory=list)
 
@@ -109,7 +111,7 @@ class Settings:
 
     @property
     def max_upload_bytes(self) -> int:
-        return self.max_upload_mb * 1024 * 1024
+        return self.legacy_upload_bytes if self.legacy_upload_bytes is not None else self.max_upload_mb * 1024 * 1024
 
     def validate(self) -> None:
         problems: list[str] = []
@@ -154,7 +156,7 @@ class Settings:
                 problems.append("CORS_ORIGINS is required in production (comma-separated list of allowed origins)")
             if not self.rate_limit_storage_uri.startswith(("redis://", "rediss://")):
                 problems.append("RATE_LIMIT_STORAGE_URI must point at Redis in production (memory:// is per-process)")
-        if self.max_upload_mb <= 0:
+        if self.max_upload_bytes <= 0:
             problems.append("MAX_UPLOAD_MB must be positive")
         if problems:
             raise ConfigError("Invalid configuration:\n  - " + "\n  - ".join(problems))
@@ -190,7 +192,11 @@ def _load() -> Settings:
         upload_dir=os.getenv("UPLOAD_DIR", os.path.join(BASE_DIR, "uploads")),
         vector_store_dir=os.getenv("VECTOR_STORE_DIR", os.path.join(BASE_DIR, "vector_store")),
         max_upload_mb=_int("MAX_UPLOAD_MB", 50),
-        cors_origins=_list("CORS_ORIGINS", default_origins),
+        legacy_upload_bytes=_int("MAX_UPLOAD_SIZE", 0)
+        if not os.getenv("MAX_UPLOAD_MB") and os.getenv("MAX_UPLOAD_SIZE")
+        else None,
+        debug=app_env == "development" and _bool("DEBUG", False),
+        cors_origins=_list("CORS_ORIGINS", _list("ALLOWED_ORIGINS", default_origins)),
         rate_limit_storage_uri=os.getenv(
             "RATE_LIMIT_STORAGE_URI", redis_url if app_env == "production" else "memory://"
         ),

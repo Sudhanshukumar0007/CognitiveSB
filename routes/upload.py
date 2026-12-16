@@ -12,6 +12,7 @@ from config import get_settings
 from loaders.file_loader import SUPPORTED_EXTENSIONS, extension_of, has_valid_signature
 from loaders.youtube_loader import extract_video_id
 from utils.auth import current_user_id
+from utils.json_safe import parse_json_request
 from utils.limiter import limiter, upload_limit
 from utils.task_runner import QueueUnavailable, enqueue
 
@@ -74,7 +75,7 @@ def upload():
             file.save(file_path)
             if os.path.getsize(file_path) > settings.max_upload_bytes:
                 Path(file_path).unlink(missing_ok=True)
-                return _error(f"File too large (max {settings.max_upload_mb} MB)", 413)
+                return _error(f"File too large (max {settings.max_upload_bytes / 1048576:g} MB)", 413)
             db.create_session(session_id, user_id, original_filename, original_filename, source="file")
         except Exception:
             Path(file_path).unlink(missing_ok=True)
@@ -83,8 +84,8 @@ def upload():
             session_id, user_id, original_filename, file_path=file_path, display_name=original_filename
         )
 
-    payload = request.get_json(silent=True) or {}
-    if isinstance(payload, dict) and isinstance(payload.get("youtube_url"), str):
+    payload = parse_json_request()
+    if isinstance(payload.get("youtube_url"), str):
         url = payload["youtube_url"]
         try:
             video_id = extract_video_id(url)

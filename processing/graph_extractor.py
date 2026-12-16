@@ -1,6 +1,6 @@
 """Knowledge-graph extraction for one session.
 
-Fixes (see fixes.md):
+Extraction safeguards:
 * PERF-01: at most GRAPH_MAX_LLM_CALLS calls per document (was one call per
   800-char chunk -> ~1,000 calls for a textbook).
 * DATA-05: always returns a dict or raises a clear error (never None).

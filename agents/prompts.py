@@ -1,6 +1,6 @@
 """Prompt text.
 
-Conventions (see fixes.md AI-02, AI-03, and the "literal {{ }}" bug):
+Prompt conventions:
 * Source material is always passed in <material> tags inside the human message,
   never in the system prompt, and is explicitly declared untrusted data.
 * Generation prompts are *functions* that return fully formatted text, so JSON

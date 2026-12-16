@@ -1,7 +1,44 @@
 # CognitiveSB
 
+[![CI and delivery](https://github.com/Sudhanshukumar0007/CognitiveSB/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Sudhanshukumar0007/CognitiveSB/actions/workflows/ci.yml)
 
-> Most study tools let you read passively. ShadowByte forces active recall — upload your material and get a Socratic tutor, structured notes, auto-generated quizzes, spaced repetition flashcards, and an interactive knowledge graph, all powered by a RAG pipeline that actually understands your content.
+CognitiveSB runs **ShadowByte**, a study app that turns documents and video transcripts into a searchable workspace. Ask questions with citations, generate notes and quizzes, review spaced-repetition flashcards, or explore a mind map.
+
+**Deployment status** — Ready for a single Linux Docker host with persistent storage. The tested low-memory setup uses SQLite keyword search, Redis and a Celery worker. Live sign-in, email delivery and AI generation require your own provider configuration. Before opening registration, review the [launch checklist](DEPLOYMENT.md#build-and-start) and [privacy draft](PRIVACY.md).
+
+[Hosting options and AWS setup](DEPLOYMENT.md) · [CI/CD](#cicd) · [Development](#local-development) · [API](#api)
+
+## Quick start with Docker Compose
+
+1. Install Docker with Compose and copy `.env.sample` to `.env` on a new installation. Keep this file private.
+2. Follow the [environment example](DEPLOYMENT.md#prepare-the-host). Set `CORS_ORIGINS=http://127.0.0.1:8080` for local use, configure Groq or Bedrock, and supply the Supabase URL and public key. Only legacy HS256 projects need the backend JWT secret.
+3. Set `EMBED_PROVIDER=keyword` for local full-text search without a model download. For semantic search choose `huggingface` or `bedrock`.
+4. From the project root, build and start the stack.
+
+```bash
+docker compose config --quiet
+docker compose build api
+docker compose build web
+docker compose up -d --no-build --wait --wait-timeout 240
+docker compose ps -a
+curl -fsS http://127.0.0.1:8080/api/ready
+```
+
+Open [ShadowByte](http://127.0.0.1:8080). The migration job should exit with status 0. The ready endpoint checks the database and broker. Test an upload to confirm that the worker can index it. For public access, use the [HTTPS instructions](DEPLOYMENT.md#build-and-start). For an upgrade, [back up the volume and rebuild legacy indexes](DEPLOYMENT.md#updating-and-backing-up) first.
+
+## CI/CD
+
+[GitHub Actions](.github/workflows/ci.yml) uses read-only repository permissions. The workflow has three stages.
+
+| Trigger | What runs |
+|---|---|
+| Pull request or push to `main` | Python lint, formatting, tests and dependency audit. Frontend lint, type checking, tests, production build and dependency audit. On success, a disposable Compose test checks startup, unauthenticated access, a signed upload, worker processing, search and deletion. |
+| Successful `main` run | Publishes a downloadable `shadowbyte-<commit>` artifact containing `shadowbyte.zip` and its SHA-256 checksum for 14 days. The ZIP contains deployment sources and sample settings. Live credentials and user files stay on the host. |
+| Manual run on `main` with **Deploy** selected | Repeats the checks, verifies the artifact, deploys over SSH to the configured production environment and checks readiness. Regular pushes never contact a production host. |
+
+Use [Actions → CI and delivery](https://github.com/Sudhanshukumar0007/CognitiveSB/actions/workflows/ci.yml) to download the artifact or run the workflow. See [one-time deployment configuration](DEPLOYMENT.md#github-actions-deployment) before selecting **Deploy**.
+
+To test the production stack without paid API calls or a real account, run `python scripts/smoke_compose.py`. To create a local release ZIP, run `python scripts/smoke_compose.py --package`.
 
 ![ShadowByte Demo](assets/demo.gif)
 
@@ -25,7 +62,7 @@
 
 ## What it does
 
-Upload a PDF, DOCX, PPTX, TXT, or YouTube URL. ShadowByte ingests it through a RAG pipeline and gives you:
+Upload a PDF, DOCX, PPTX or TXT file, or paste a YouTube URL with an accessible transcript.
 
 - **4 chat modes** — Simple (real-world examples), Technical (precise, architecture-level), Exam Prep (high-yield definitions and traps), Teach Back (you explain, it critiques against your material)
 - **Structured notes** — key topics extracted with difficulty ratings, click any topic to go deeper
@@ -40,9 +77,9 @@ Upload a PDF, DOCX, PPTX, TXT, or YouTube URL. ShadowByte ingests it through a R
 
 **Backend**
 - Python 3.12, Flask (app factory) served by Gunicorn (`gthread` workers for SSE)
-- LangChain; LLMs from **Groq** or **AWS Bedrock** (configurable, with cross-provider fallback)
+- LangChain with LLMs from **Groq** or **AWS Bedrock** (configurable, with cross-provider fallback)
 - Embeddings from local **HuggingFace sentence-transformers** or **Bedrock Titan**
-- FAISS, one isolated index per study session
+- SQLite FTS5 keyword search or FAISS semantic search, with one index per study session
 - Celery + Redis for ingestion and generation jobs (with time limits, retries, and fast-fail broker timeouts)
 - SQLite (WAL, foreign keys enabled) with versioned migrations
 - Supabase Auth (HS256 / JWKS JWT verified server-side), Flask-Limiter rate limiting
@@ -51,7 +88,7 @@ Upload a PDF, DOCX, PPTX, TXT, or YouTube URL. ShadowByte ingests it through a R
 **Frontend**
 - React 19, TypeScript, Vite (route-level code splitting)
 - Tailwind CSS, Framer Motion, React Force Graph 2D
-- React Router, Lucide Icons, Sonner; Vitest for unit tests
+- React Router, Lucide Icons, Sonner and Vitest for unit tests
 
 **Infra & CI**
 - Docker & Docker Compose (`web` nginx + `api` + `worker` + `redis` + one-shot `migrate`)
@@ -70,10 +107,10 @@ Browser ──► nginx (SPA + /api proxy, security headers)
                ▼                               │
              Redis ◄──────────────────── Celery worker
                                                │
-             ingestion: load → chunk → embed → FAISS index per session
+             ingestion: load → chunk → keyword or vector index per session
              generation: notes / flashcards / quiz / mind map (schema-validated LLM JSON)
 
-Shared volume (/data): SQLite DB · per-session vector indexes · in-flight uploads
+Shared volume (/data): SQLite DB · per-session search indexes · in-flight uploads
 LLM provider:  Groq | AWS Bedrock  (primary + optional fallback)
 ```
 
@@ -88,18 +125,17 @@ LLM provider:  Groq | AWS Bedrock  (primary + optional fallback)
 ├── llm/                    # Provider factory (Groq/Bedrock), generator, error classification
 ├── loaders/                # PDF, DOCX, PPTX, TXT, YouTube loaders
 ├── processing/             # Chunker, embedder, context sampling, graph extractor
-├── retrieval/              # Per-session FAISS indexes
+├── retrieval/              # Isolated keyword and FAISS indexes
 ├── routes/                 # Flask API blueprints
 ├── utils/                  # Auth, rate limiter, task runner, logging/metrics
-├── scripts/                # One-off data migration for pre-audit data
-├── evals/                  # Offline RAG quality evaluation (run_rag_eval.py)
+├── scripts/                # Data migration, release packaging and Compose smoke test
+├── evals/                  # Live provider RAG evaluation (run_rag_eval.py)
 ├── tests/                  # pytest suite (no network needed)
 ├── frontend/               # Vite + React app (+ Dockerfile / nginx.conf)
-├── .github/workflows/      # CI pipeline (backend, frontend, docker)
+├── .github/workflows/      # CI, artifact delivery and optional deployment
 ├── Dockerfile              # API + worker image
 ├── docker-compose.yml      # web · api · worker · redis · migrate
-├── AUDIT.md                # Production-readiness audit findings
-├── fixes.md                # Fix log and verification notes
+├── DEPLOYMENT.md           # Hosting, HTTPS, updates and backups
 └── PRIVACY.md              # Draft data handling & third-party processor disclosure
 ```
 
@@ -119,7 +155,7 @@ All routes are under `/api` and require `Authorization: Bearer <Supabase access 
 | `GET` | `/api/sessions/<id>/messages` | Chat history |
 | `GET` | `/api/progress/<id>` | Quiz scores and flashcard mastery for a session |
 | `DELETE` | `/api/sessions/<id>` | Delete a session and all its data |
-| `DELETE` | `/api/account/data` | Delete all of your data |
+| `DELETE` | `/api/account/data` | Delete all study data while keeping your login |
 | `GET` / `POST` | `/api/notes/<id>` · `/api/notes/generate/<id>` | Notes |
 | `GET` / `POST` | `/api/flashcards/<id>` · `/api/flashcards/generate/<id>` | Flashcards |
 | `POST` | `/api/flashcards/rate` | Rate a card (SM-2 scheduling) |
@@ -162,10 +198,10 @@ cp .env.sample .env             # then fill it in (see Configuration)
 ```bash
 cd frontend
 cp .env.example .env            # Supabase URL + anon key
-npm install
+npm ci
 ```
 
-**3. Run**
+**3. Run each service in its own terminal from the repository root**
 
 ```bash
 python app.py                                                       # API on :5000 (auto-migrates dev DB with backup)
@@ -181,7 +217,7 @@ Redis is optional in development: with `EAGER_TASKS=true` (the dev default) jobs
 
 ```bash
 ruff check . && ruff format --check . && pytest
-cd frontend && npm run lint && npm run typecheck && npm test && npm run build
+(cd frontend && npm run lint && npm run typecheck && npm test && npm run build)
 
 # Optional online RAG quality eval (uses real configured LLM/embedding keys):
 python evals/run_rag_eval.py
@@ -193,7 +229,7 @@ python evals/run_rag_eval.py
 python scripts/migrate_legacy_data.py
 ```
 
-This backs up the SQLite DB, migrates the schema, builds per-session indexes for any unindexed sessions, and reports ownerless sessions (which are inaccessible after the auth fix). Pass `--assign-owner <your-supabase-user-id>` to claim legacy sessions (or `--delete-ownerless` to remove them) and `--remove-legacy-artifacts` to delete the old global FAISS files and `knowledge_graph.json`.
+This backs up SQLite before a schema upgrade, applies migrations, builds per-session indexes for any unindexed sessions, and reports ownerless sessions (which are inaccessible after the auth fix). Only assign ownerless sessions after verifying ownership. See the migration script’s `--help` for options.
 
 ---
 
@@ -254,7 +290,7 @@ Start with the [free hosting and AWS guide](DEPLOYMENT.md). It covers single-hos
 
 ## Quality, security & known limits
 
-- **Audit & fix log:** [`AUDIT.md`](AUDIT.md) (85 findings) and [`fixes.md`](fixes.md) (historical findings and subsequent deployment fixes).
+- **Regression tests** cover JWT verification, ownership, uploads, data integrity, retrieval and worker failures. See [backend tests](tests/) and [frontend tests](frontend/src/lib/).
 - **Hardening applied:** fail-closed Supabase JWT auth on all `/api/*` routes, per-session FAISS indexes, magic-byte upload validation (`%PDF-`, ZIP for DOCX/PPTX, non-binary TXT), prompt-injection delimiters, Pydantic-validated LLM JSON, server-side quiz grading, atomic SQLite updates (`BEGIN IMMEDIATE`), strict CSP & security headers, and `DELETE /api/account/data`.
 - **Privacy:** [`PRIVACY.md`](PRIVACY.md) is a factual draft covering storage, retention, and third-party processors — fill in the bracketed fields and review before publishing.
 - **Known limits:** single-host SQLite + shared `/data` volume (multi-host scaling requires Postgres + pgvector + S3/Supabase Storage). The dashboard erases study data. Supabase account deletion remains an operator action.

@@ -1,6 +1,6 @@
 """SQLite persistence layer.
 
-Design notes (see fixes.md: ARCH-02, ARCH-03, DATA-01, DATA-02, DEP-07):
+Design notes:
 * Every call opens a short-lived connection that is always closed, with
   WAL journaling, a busy timeout and foreign-key enforcement.
 * Writes that merge into the session JSON run inside BEGIN IMMEDIATE so the

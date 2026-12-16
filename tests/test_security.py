@@ -1,4 +1,4 @@
-"""Regression tests for the security findings in AUDIT.md (SEC-*)."""
+"""Regression tests for authentication, isolation and request handling."""
 
 from __future__ import annotations
 

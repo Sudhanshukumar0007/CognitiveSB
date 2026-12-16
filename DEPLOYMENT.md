@@ -120,3 +120,20 @@ For a static host use Node 24, project root `frontend`, build `npm ci && npm run
 ## Verify without accounts
 
 Run `python scripts/smoke_compose.py` with Docker Desktop or Docker Engine running. The script uses temporary source copies, a unique project, temporary test credentials and a random loopback port. It builds Linux images, checks migrations, health, SPA routes and auth, submits a synthetic upload through nginx, polls the real Celery task, searches the resulting index and checks deletion. It removes its disposable deployment. No email, cloud account, public certificate or paid model call is involved.
+
+## GitHub Actions deployment
+
+The workflow automatically delivers a source ZIP after successful checks on `main`. To use the optional SSH deployment, set up one Linux host with Bash, Docker Compose, unzip, sha256sum and a dedicated deployment user with Docker access. The deployment uses the HTTPS override, so set up DNS and ports 80 and 443 first.
+
+1. On the server create `~/shadowbyte/.env` for the deployment user with mode 600. Set `SITE_DOMAIN`, the matching HTTPS origin, provider credentials and Supabase settings as above. Keep app secrets on the host. The script uses the fixed Compose project name `shadowbyte`. For an existing installation check `docker compose ls` and migrate or back up its volumes before adopting a new project name.
+2. In GitHub **Settings → Environments**, create `production`, restrict it to `main` and configure a required reviewer if available. Store the four values below as environment secrets. Keep SSH restricted to trusted runner network routes. If the runner cannot access the host, use the downloadable artifact and manual steps.
+3. In **Actions → CI and delivery → Run workflow**, choose `main`, select the deployment checkbox and run. The default is checks and packaging only. Review any pending approval and the run log. Verify the public HTTPS URL and real sign-in separately.
+
+| Environment secret | Value |
+|---|---|
+| `DEPLOY_HOST` | Server hostname or IPv4 address, without a scheme or port. SSH uses port 22. |
+| `DEPLOY_USER` | Dedicated Linux username with the corresponding public key authorized |
+| `DEPLOY_SSH_KEY` | Dedicated non-interactive private key, including header and footer |
+| `DEPLOY_KNOWN_HOSTS` | Verified OpenSSH host-key entry for exactly that hostname or address. Confirm the fingerprint through the host console. |
+
+The server verifies the ZIP checksum and builds each version in `~/shadowbyte/releases/`. The `~/shadowbyte/current` symlink changes after a successful readiness check. A failed rollout can still leave changed containers or database migrations. Keep a pre-deployment backup. To return to a compatible previous release, enter its directory and repeat the build and HTTPS startup commands using `docker compose -p shadowbyte -f docker-compose.yml -f compose.https.yml`. Restore the matching backup first when schema changes are incompatible. Monitor disk space as old release directories remain available.

@@ -6,7 +6,7 @@
 #
 # The api and worker share the `data` volume (SQLite, per-session vector indexes,
 # in-flight uploads). That works on ONE host. To scale across hosts, move to
-# Postgres + pgvector + object storage (see fixes.md, ARCH-01).
+# Postgres + pgvector + object storage (see DEPLOYMENT.md).
 
 x-app: &app
   image: ${APP_IMAGE:-shadowbyte-api:local}

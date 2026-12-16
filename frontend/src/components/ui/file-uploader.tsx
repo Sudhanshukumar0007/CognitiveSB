@@ -1,6 +1,7 @@
+import { useTaskSignal } from '../../hooks/useTaskSignal'
 import { useState, useRef } from 'react'
 import { UploadCloud, Video as Youtube, File as FileIcon, X } from 'lucide-react'
-import { uploadFile, uploadYouTube } from '../../lib/api'
+import { uploadFile, uploadYouTube, waitForTaskResult, errorMessage } from '../../lib/api'
 import { toast } from 'sonner'
 import { motion } from 'framer-motion'
 
@@ -48,44 +49,36 @@ export function FileUploader({ onSuccess }: { onSuccess: (sessionId: string) => 
     setFile(f)
   }
 
-  const simulateProgress = () => {
-    setProgress(0)
-    const interval = setInterval(() => {
-      setProgress(p => {
-        if (p >= 90) {
-          clearInterval(interval)
-          return 90
-        }
-        return p + 10
-      })
-    }, 500)
-    return interval
-  }
+  const [phase, setPhase] = useState<'idle' | 'uploading' | 'processing'>('idle')
 
+  // FE-02: real progress. 0-70% = bytes actually sent; 70-95% = server-side processing.
+  const beginTask = useTaskSignal()
   const handleUpload = async () => {
     if (tab === 'file' && !file) return
     if (tab === 'youtube' && !youtubeUrl) return
 
+    const signal = beginTask()
     setIsUploading(true)
-    const progInt = simulateProgress()
-    
+    setProgress(0)
     try {
-      let res
-      if (tab === 'file') {
-        res = await uploadFile(file!)
-      } else {
-        res = await uploadYouTube(youtubeUrl)
+      setPhase('uploading')
+      const res = tab === 'file'
+        ? await uploadFile(file!, fraction => setProgress(Math.round(fraction * 70)))
+        : await uploadYouTube(youtubeUrl)
+      if (signal.aborted) return
+      setPhase('processing')
+      setProgress(75)
+      if (res.status === 'processing' && res.task_id) {
+        await waitForTaskResult(res.task_id, { signal })
       }
-      clearInterval(progInt)
       setProgress(100)
       toast.success('Ready to study!')
-      
-      setTimeout(() => onSuccess(res.session_id), 500)
+      setTimeout(() => { if (!signal.aborted) onSuccess(res.session_id) }, 300)
     } catch (err: unknown) {
-      clearInterval(progInt)
+      if (signal.aborted) return
       setProgress(0)
-      const message = err instanceof Error ? err.message : 'Upload failed'
-      toast.error(message)
+      setPhase('idle')
+      toast.error(errorMessage(err, 'Upload failed'))
       setIsUploading(false)
     }
   }
@@ -209,7 +202,7 @@ export function FileUploader({ onSuccess }: { onSuccess: (sessionId: string) => 
                  : 'bg-[var(--accent-purple)] text-white hover:opacity-90'}
              `}
            >
-             {isUploading ? 'Processing...' : 'Start Studying'}
+             {phase === 'uploading' ? `Uploading… ${Math.round(progress / 0.7)}%` : phase === 'processing' ? 'Reading your material…' : 'Start Studying'}
            </button>
         </div>
       </div>

@@ -1,0 +1,5 @@
+# Dev/CI tools. Install AFTER the hashed runtime lock:
+#   pip install --require-hashes -r requirements.txt && pip install -r requirements-dev.txt
+pytest==9.2.0
+ruff==0.17.6
+pip-audit>=2.9,<3

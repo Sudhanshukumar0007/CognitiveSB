@@ -1,220 +1,144 @@
-import os
-from dotenv import load_dotenv
-load_dotenv()  # must be first — before any module that reads env vars
+"""Flask application factory.
 
-from flask import Flask, render_template, request, Response, stream_with_context, jsonify
-from werkzeug.utils import secure_filename  # ADDED: Import secure_filename
-from loaders.loader_manager import LoaderManager
-from loaders.youtube_loader import YoutubeLoader
-from processing.chunker import Chunker
-from processing.embedder import Embedder
-from retrieval.vector_store import VectorStore
+Run locally:      python app.py            (or: flask --app app run)
+Run in production: gunicorn -c gunicorn.conf.py "app:create_app()"
+"""
 
-from db import init_db
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
-from routes.upload import upload_bp
-from routes.chat import chat_bp
-from routes.graph import graph_bp
-from routes.flashcards import flashcards_bp
-from routes.quiz import quiz_bp
-from routes.notes import notes_bp
-from routes.sessions import sessions_bp
-from routes.fact import fact_bp
+from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from celery_app import celery
+import db
+from config import get_settings
+from utils.auth import authenticate_request
+from utils.limiter import limiter
+from utils.observability import configure_logging, init_sentry, request_id_var
+from utils.task_runner import QueueUnavailable
 
-init_db()
+log = logging.getLogger(__name__)
 
-app = Flask(__name__)
-CORS(app, origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174", "http://127.0.0.1:5174"])
-
-app.register_blueprint(upload_bp, url_prefix='/api')
-app.register_blueprint(chat_bp, url_prefix='/api')
-app.register_blueprint(graph_bp, url_prefix='/api')
-app.register_blueprint(flashcards_bp, url_prefix='/api')
-app.register_blueprint(quiz_bp, url_prefix='/api')
-app.register_blueprint(notes_bp, url_prefix='/api')
-app.register_blueprint(sessions_bp, url_prefix='/api')
-app.register_blueprint(fact_bp, url_prefix='/api')
-
-@app.errorhandler(Exception)
-def handle_exception(e):
-    return jsonify({"error": "server_error", "message": str(e)}), 500
+# Endpoints reachable without a token. Everything else under /api requires auth (SEC-04).
+PUBLIC_ENDPOINTS = {"sessions.health", "sessions.ready"}
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
-@app.route("/api/task/<task_id>", methods=["GET"])
-def task_status(task_id):
-    result = celery.AsyncResult(task_id)
-    if result.state == "PENDING":
-        return jsonify({"state": "pending"})
-    if result.state == "FAILURE":
-        return jsonify({"state": "failure", "error": str(result.info)}), 500
-    if result.state == "SUCCESS":
-        return jsonify({"state": "success", "result": result.result})
-    return jsonify({"state": result.state.lower()})
+def _register_blueprints(app: Flask) -> None:
+    from routes.chat import chat_bp
+    from routes.fact import fact_bp
+    from routes.flashcards import flashcards_bp
+    from routes.graph import graph_bp
+    from routes.notes import notes_bp
+    from routes.quiz import quiz_bp
+    from routes.sessions import sessions_bp
+    from routes.task_status import tasks_bp
+    from routes.upload import upload_bp
+
+    for blueprint in (upload_bp, chat_bp, graph_bp, flashcards_bp, quiz_bp, notes_bp, sessions_bp, fact_bp, tasks_bp):
+        app.register_blueprint(blueprint, url_prefix="/api")
 
 
-app.config['UPLOAD_FOLDER'] = 'uploads'
-app.config['ALLOWED_EXTENSIONS'] = {'pdf','txt','docx','pptx'}
+def _register_error_handlers(app: Flask) -> None:
+    # REL-01: HTTP errors keep their real status code (404 stays 404, 413 stays 413).
+    @app.errorhandler(HTTPException)
+    def http_error(exc: HTTPException):
+        code = exc.code or 500
+        name = (exc.name or "error").lower().replace(" ", "_")
+        message = exc.description if code < 500 else "Internal server error"
+        if code == 413:
+            message = f"File too large (max {get_settings().max_upload_mb} MB)"
+        return jsonify({"error": name, "message": message, "request_id": request_id_var.get()}), code
 
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in app.config['ALLOWED_EXTENSIONS']
+    @app.errorhandler(QueueUnavailable)
+    def queue_unavailable(exc: QueueUnavailable):
+        return jsonify({"error": "service_unavailable", "message": str(exc), "request_id": request_id_var.get()}), 503
+
+    # SEC-09: unexpected errors are logged with a request id; clients get no internals.
+    @app.errorhandler(Exception)
+    def unhandled(exc: Exception):
+        log.exception("unhandled error on %s %s", request.method, request.path)
+        return jsonify(
+            {"error": "server_error", "message": "Internal server error", "request_id": request_id_var.get()}
+        ), 500
 
 
-@app.route("/", methods=["GET", "POST"])
-def index():
-    message = ""
+def _register_request_hooks(app: Flask) -> None:
+    @app.before_request
+    def assign_request_id():
+        incoming = request.headers.get("X-Request-Id", "")
+        rid = incoming if _REQUEST_ID.match(incoming) else uuid.uuid4().hex
+        g.request_id = rid
+        request_id_var.set(rid)
 
-    if request.method == "POST":
+    # Registered BEFORE limiter.init_app so rate-limit keys can use g.user_id.
+    @app.before_request
+    def require_auth():
+        if request.method == "OPTIONS" or not request.path.startswith("/api/"):
+            return None
+        if request.endpoint in PUBLIC_ENDPOINTS:
+            return None
+        return authenticate_request()
 
-        if "file" not in request.files:
-            message = "No file part"
-            return render_template("index.html", message=message)
+    @app.after_request
+    def security_headers(response):
+        # SEC-14: the API only serves JSON / SSE, so lock it down completely.
+        response.headers["X-Request-Id"] = getattr(g, "request_id", "-")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        if request.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        if get_settings().is_production:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
 
-        file = request.files["file"]
 
-        if file.filename == "":
-            message = "No selected file"
-            return render_template("index.html", message=message)
+def create_app() -> Flask:
+    settings = get_settings()
+    settings.validate()  # CFG-02: refuse to boot with missing/unsafe configuration
+    configure_logging(settings.log_level, settings.log_json)
+    init_sentry(settings.sentry_dsn, settings.app_env, settings.app_version)
 
-        if file and allowed_file(file.filename):
-            # FIXED: Sanitize the filename before saving to prevent Path Traversal
-            filename = secure_filename(file.filename)
-            filepath = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-            file.save(filepath)
+    if not settings.is_production:
+        db.migrate()  # production runs `python -m db migrate` as a release step (DEP-07)
 
-            loader = LoaderManager()
-            documents = loader.load(filepath)
+    app = Flask(__name__)
+    # SEC-06: Werkzeug rejects oversized bodies with 413 before reading them.
+    app.config["MAX_CONTENT_LENGTH"] = settings.max_upload_bytes + 1024 * 1024  # + multipart overhead
+    app.config["RATELIMIT_STORAGE_URI"] = settings.rate_limit_storage_uri
+    app.config["RATELIMIT_DEFAULT"] = settings.rate_limit_default
+    app.config["RATELIMIT_HEADERS_ENABLED"] = True
 
-            # Chunking
-            chunker = Chunker()
-            chunks = chunker.split(documents)
+    if settings.trusted_proxy_hops:
+        # Correct client IP / scheme behind nginx (rate limiting, HSTS, logs).
+        hops = settings.trusted_proxy_hops
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=hops, x_proto=hops, x_host=hops)
 
-            # Extract text from chunks
-            texts = [doc.page_content for doc in chunks]
-
-            # Embedding (LangChain)
-            embedder = Embedder()
-            
-            # Vector Store (LangChain native handles embedding execution internally)
-            vector_store = VectorStore()
-            vector_store.add(embedder.model, chunks)
-            vector_store.save()
-            
-            # Extract Knowledge Graph
-            from processing.graph_extractor import extract_knowledge_graph
-            extract_knowledge_graph(chunks)
-
-            message = f"File uploaded and loaded successfully! Pages loaded: {len(documents)}"
-            return render_template("index.html", message=message)
-
-        else:
-            message = "Only PDF files allowed."
-            return render_template("index.html", message=message)
-
-    return render_template("index.html", message=message)
-
-@app.route("/query", methods=["POST"])
-def query():
-    from processing.graph import rag_graph
-
-    user_query = request.form["query"]
-
-    # Run LangGraph workflow
-    inputs = {"query": user_query}
-    result = rag_graph.invoke(inputs)
-    answer = result["answer"]
-
-    return render_template("index.html", answer=answer)
-
-@app.route("/youtube", methods=["GET", "POST"])
-def youtube():
-
-    message = ""
-
-    if request.method == "POST":
-        url = request.form["url"]
-
-        try:
-            loader = YoutubeLoader(url)
-            documents = loader.load()
-
-            # Chunking
-            chunker = Chunker()
-            chunks = chunker.split(documents)
-
-            # Extract text
-            texts = [doc.page_content for doc in chunks]
-
-            # Embedding
-            embedder = Embedder()
-            
-            # Vector Store
-            vector_store = VectorStore()
-            vector_store.add(embedder.model, chunks)
-            vector_store.save()
-            
-            # Extract Knowledge Graph
-            from processing.graph_extractor import extract_knowledge_graph
-            extract_knowledge_graph(chunks)
-
-            message = "YouTube transcript loaded successfully!"
-
-        except Exception as e:
-            message = f"Error loading YouTube transcript: {str(e)}"
-
-    # 🔴 ALWAYS return something
-    return render_template("index.html", message=message)
-
-@app.route("/api/chat", methods=["POST"])
-def api_chat():
-    data = request.get_json() or {}
-    message = data.get("message", "")
-    mode = data.get("mode", "normal")
-    history = data.get("history", [])
-    file_data = data.get("file", None)
-
-    # Build mode-aware system prefix
-    mode_prefixes = {
-        "socratic_quiz": "You are a Socratic tutor. Never give direct answers. Only ask probing questions that guide the student to the answer.",
-        "explain_simple": "Explain everything as simply as possible, like the student is 12 years old. Use analogies and short sentences.",
-        "feynman": "You are a curious student. The user will explain a concept to you. Ask follow-up questions whenever something is unclear.",
-        "exam_prep": "You are an exam coach. Focus only on likely exam questions, key definitions, and common mistakes students make.",
-        "normal": "You are ShadowByte, a helpful AI study companion. Be clear, concise, and accurate."
-    }
-    system_hint = mode_prefixes.get(mode, mode_prefixes["normal"])
-    full_query = f"{system_hint}\n\nStudent: {message}"
-
-    def generate():
-        try:
-            from processing.graph import rag_graph
-            result = rag_graph.invoke({"query": full_query})
-            
-            # Extract answer
-            answer = result.get("answer", str(result)) if isinstance(result, dict) else str(result)
-            
-            # Stream word by word
-            import time
-            words = answer.split(" ")
-            for i, word in enumerate(words):
-                chunk = word + (" " if i < len(words) - 1 else "")
-                yield f"data: {chunk}\n\n"
-                time.sleep(0.02)
-            
-            yield "data: [DONE]\n\n"
-        except Exception as e:
-            yield f"data: [ERROR] {str(e)}\n\n"
-
-    return Response(
-        stream_with_context(generate()),
-        mimetype="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Access-Control-Allow-Origin": "*"
-        }
+    # SEC-10: origins come from config; no blanket "*" on any response.
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": settings.cors_origins}},
+        allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
+        expose_headers=["X-Request-Id", "Retry-After"],
+        max_age=600,
     )
 
-if __name__ == '__main__':
-    # FIXED: Disabled debug mode for production security
-    app.run(debug=False, port=5000)
+    _register_request_hooks(app)
+    limiter.init_app(app)
+    _register_blueprints(app)
+    for endpoint in PUBLIC_ENDPOINTS:
+        limiter.exempt(app.view_functions[endpoint])
+    _register_error_handlers(app)
+    log.info("ShadowByte API started (env=%s, version=%s)", settings.app_env, settings.app_version)
+    return app
+
+
+if __name__ == "__main__":
+    create_app().run(host="127.0.0.1", port=5000, debug=False, threaded=True)

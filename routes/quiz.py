@@ -1,100 +1,83 @@
-import json
+from __future__ import annotations
+
+import logging
+
 from flask import Blueprint, jsonify, request
-import json
-from routes.store import session_store
-from llm.generator import Generator
-from agents.prompts import QUIZ_MCQ_PROMPT, QUIZ_SHORT_ANSWER_PROMPT
-from agents.prompts import GRADING_PROMPT
-from utils.json_helper import extract_json
-from db import record_quiz_score
 
-quiz_bp = Blueprint('quiz', __name__)
+import db
+from agents.prompts import grading_prompt
+from agents.schemas import Grade
+from llm.generator import Generator, LLMOutputError
+from routes.common import start_generation
+from utils.auth import load_owned_session, owned_session
+from utils.limiter import generate_limit, limiter
 
-@quiz_bp.route('/quiz/<session_id>', methods=['GET'])
-def get_quiz(session_id):
-    if session_id not in session_store:
-        return jsonify({"error": "not_found"}), 404
-        
-    quiz = session_store[session_id].get("quiz")
-    if not quiz:
-        return jsonify({"mcq": [], "short_answer": []})
-    return jsonify(quiz)
+log = logging.getLogger(__name__)
+quiz_bp = Blueprint("quiz", __name__)
 
-@quiz_bp.route('/quiz/generate/<session_id>', methods=['POST'])
-def generate_quiz(session_id):
-    if session_id not in session_store:
-        return jsonify({"error": "not_found"}), 404
-        
-    full_text = session_store[session_id].get("full_text", "")[:6000]
-    if not full_text:
-        return jsonify({"error": "no_text"}), 400
-        
-    data = request.json or {}
-    difficulty = data.get('difficulty', 'medium')
-    count = data.get('count', 5)
-    
-    # We could adjust prompts based on difficulty and count, but for now we'll append to the prompt.
-    custom_instruction = f" Ensure the difficulty is {difficulty}. Generate exactly {count} questions."
-    
-    generator = Generator(json_mode=True)
+DIFFICULTIES = {"easy", "medium", "hard"}
+MAX_QUESTIONS = 20
+MAX_ANSWER_CHARS = 3000
+
+
+@quiz_bp.route("/quiz/<session_id>", methods=["GET"])
+@owned_session
+def get_quiz(session):
+    return jsonify(session.get("quiz") or {"mcq": [], "short_answer": []})
+
+
+@quiz_bp.route("/quiz/generate/<session_id>", methods=["POST"])
+@limiter.limit(generate_limit)
+@owned_session
+def generate_quiz(session):
+    from tasks import generate_quiz_task
+
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "bad_request", "message": "Expected a JSON object"}), 400
+    # SEC-07: whitelist / clamp everything that reaches the prompt or drives cost.
+    difficulty = str(data.get("difficulty", "medium")).lower()
+    if difficulty not in DIFFICULTIES:
+        return jsonify({"error": "bad_request", "message": "difficulty must be easy, medium or hard"}), 400
     try:
-        def generate_json(prompt_template, text):
-            try:
-                prompt = prompt_template + custom_instruction
-                res = generator.chain.invoke({"context": text, "question": prompt})
-                from utils.json_helper import extract_json
-                return extract_json(res)
-            except Exception:
-                pass
-            return None
+        count = int(data.get("count", 5))
+    except (TypeError, ValueError, OverflowError):
+        return jsonify({"error": "bad_request", "message": "count must be a number"}), 400
+    count = max(1, min(MAX_QUESTIONS, count))
+    return start_generation(generate_quiz_task, session, "quiz", difficulty=difficulty, count=count)
 
-        mcq = generate_json(QUIZ_MCQ_PROMPT, full_text) or {"mcq": []}
-        sa = generate_json(QUIZ_SHORT_ANSWER_PROMPT, full_text) or {"short_answer": []}
-        
-        for i, m in enumerate(mcq.get("mcq", [])):
-            m["id"] = f"mcq_{i}"
-            
-        for i, s in enumerate(sa.get("short_answer", [])):
-            s["id"] = f"sa_{i}"
-            
-        quiz = {"mcq": mcq.get("mcq", []), "short_answer": sa.get("short_answer", [])}
-        session_data = session_store[session_id]
-        session_data["quiz"] = quiz
-        session_store[session_id] = session_data
-        return jsonify(quiz)
-    except Exception as e:
-        return jsonify({"error": "generation_failed", "message": str(e)}), 500
 
-@quiz_bp.route('/quiz/grade', methods=['POST'])
+@quiz_bp.route("/quiz/grade", methods=["POST"])
+@limiter.limit(generate_limit)
 def grade_answer():
-    data = request.json or {}
-    question = data.get("question", "")
-    user_answer = data.get("user_answer", "")
-    sample_answer = data.get("sample_answer", "")
-    session_id = data.get("session_id", "")
-    
-    generator = Generator(json_mode=True)
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "bad_request", "message": "Expected a JSON object"}), 400
+    session, err = load_owned_session(data.get("session_id"))
+    if err:
+        return err
+
+    user_answer = data["user_answer"].strip() if isinstance(data.get("user_answer"), str) else ""
+    if not user_answer:
+        return jsonify({"error": "bad_request", "message": "user_answer is required"}), 400
+    if len(user_answer) > MAX_ANSWER_CHARS:
+        return jsonify({"error": "bad_request", "message": "Answer is too long"}), 400
+
+    # SEC-08: the question and rubric come from the stored quiz, never from the client.
+    question_id = data.get("question_id")
+    questions = (session.get("quiz") or {}).get("short_answer", [])
+    question = next((q for q in questions if q.get("id") == question_id), None)
+    if question is None:
+        return jsonify({"error": "not_found", "message": "Question not found"}), 404
+
+    rubric = f"Question: {question['question']}\nSample correct answer: {question['sample_answer']}"
     try:
-        res = generator.chain.invoke({
-            "context": f"Question: {question}\nSample Answer: {sample_answer}", 
-            "question": GRADING_PROMPT.format(question=question, sample_answer=sample_answer, user_answer=user_answer)
-        })
-        grading = extract_json(res)
-        if grading:
-            if session_id and "score" in grading:
-                record_quiz_score(session_id, grading["score"])
-            return jsonify(grading)
-    except Exception:
-        pass
-        
-    # Fallback
-    fallback = {
-        "score": 5, 
-        "feedback": "Unable to grade automatically. Please compare with sample answer.", 
-        "correct_concepts": [], 
-        "missed_concepts": [],
-        "study_tip": "Review the sample answer and compare it against your response."
-    }
-    if session_id:
-        record_quiz_score(session_id, fallback["score"])
-    return jsonify(fallback)
+        grade = Generator(json_mode=True, purpose="grade", max_tokens=800).structured(
+            rubric, grading_prompt(user_answer), Grade
+        )
+    except LLMOutputError:
+        log.warning("grading output invalid for session %s", session["id"])
+        return jsonify({"error": "grading_failed", "message": "Could not grade this answer. Please try again."}), 502
+
+    db.record_quiz_score(session["id"], grade.score)
+    return jsonify(grade.model_dump())

@@ -1,5 +1,7 @@
+import { useTaskSignal } from '../../hooks/useTaskSignal'
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { getGraph, getFact } from '../../lib/api'
+import { getGraph, getFact, generateGraph, errorMessage } from '../../lib/api'
+import { toast } from 'sonner'
 import type { Node, Link } from '../../lib/api'
 import ForceGraph2D from 'react-force-graph-2d'
 import type { ForceGraphMethods, LinkObject, NodeObject } from 'react-force-graph-2d'
@@ -41,45 +43,42 @@ export function KnowledgeGraph({ sessionId }: { sessionId: string }) {
   const [selectedNode, setSelectedNode] = useState<StyledNode | null>(null)
   const fgRef = useRef<GraphMethods | undefined>(undefined)
 
-  useEffect(() => {
-    if (!sessionId) return
-    setLoading(true)
-    getGraph(sessionId)
-      .then(data => {
-        setGraphData(data)
-        // Automatically expand the root node on load
-        if (data.nodes.length > 0) {
-           const incomingCount: Record<string, number> = {}
-           data.nodes.forEach(n => incomingCount[n.id] = 0)
-           ;(data.links as GraphLink[]).forEach(l => {
-             const targetId = endpointId(l.target)
-             incomingCount[targetId] = (incomingCount[targetId] || 0) + 1
-           })
-           const root = data.nodes.find(n => incomingCount[n.id] === 0) || data.nodes[0]
-           setExpandedNodes(new Set([root.id]))
-        }
-        setLoading(false)
-      })
-      .catch(() => setLoading(false))
-  }, [sessionId])
-
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set())
+
+  const showGraph = useCallback((data: typeof graphData) => {
+    const targets = new Set(data.links.map(link => endpointId(link.target)))
+    const root = data.nodes.find(node => !targets.has(node.id)) ?? data.nodes[0]
+    setGraphData(data)
+    setExpandedNodes(new Set(root ? [root.id] : []))
+    setSelectedNode(null)
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    getGraph(sessionId)
+      .then(data => { if (active) showGraph(data) })
+      .catch(error => { if (active) toast.error(errorMessage(error, 'Could not load the mind map')) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [sessionId, showGraph])
 
   const visibleGraphData = useMemo(() => {
     if (!graphData.nodes.length) return { nodes: [], links: [] }
 
+    // The force simulation mutates coordinates and link endpoints. Keep React state intact.
+    const nodes: StyledNode[] = graphData.nodes.map(node => ({ ...node }))
     const visibleNodes = new Set<string>()
     const incomingCount: Record<string, number> = {}
-    graphData.nodes.forEach(n => incomingCount[n.id] = 0)
-    const graphLinks = graphData.links as GraphLink[]
+    nodes.forEach(n => incomingCount[n.id] = 0)
+    const graphLinks = graphData.links.map(link => ({ ...link })) as GraphLink[]
     graphLinks.forEach(l => {
       const targetId = endpointId(l.target)
       incomingCount[targetId] = (incomingCount[targetId] || 0) + 1
     })
 
     // roots are nodes with 0 incoming edges
-    let roots = graphData.nodes.filter(n => incomingCount[n.id] === 0) as StyledNode[]
-    if (roots.length === 0) roots = [graphData.nodes[0] as StyledNode]
+    let roots = nodes.filter(n => incomingCount[n.id] === 0) as StyledNode[]
+    if (roots.length === 0) roots = [nodes[0] as StyledNode]
 
     const branchColors = ['#a855f7', '#14b8a6', '#f43f5e', '#ec4899', '#f59e0b', '#3b82f6'];
     
@@ -91,7 +90,7 @@ export function KnowledgeGraph({ sessionId }: { sessionId: string }) {
        const mainLinks = graphLinks.filter(l => endpointId(l.source) === root.id);
        mainLinks.forEach((l, i) => {
           const tId = endpointId(l.target);
-          const tNode = graphData.nodes.find(n => n.id === tId) as StyledNode;
+          const tNode = nodes.find(n => n.id === tId) as StyledNode;
           if (tNode) {
              tNode.isMainBranch = true;
              tNode.branchColor = branchColors[i % branchColors.length];
@@ -103,7 +102,7 @@ export function KnowledgeGraph({ sessionId }: { sessionId: string }) {
                const cLinks = graphLinks.filter(cl => endpointId(cl.source) === curr.id);
                cLinks.forEach(cl => {
                  const ctId = endpointId(cl.target);
-                 const ctNode = graphData.nodes.find(n => n.id === ctId) as StyledNode;
+                 const ctNode = nodes.find(n => n.id === ctId) as StyledNode;
                  if (ctNode && !ctNode.branchColor) {
                     ctNode.branchColor = tNode.branchColor;
                     ctNode.isSubNode = true;
@@ -128,14 +127,14 @@ export function KnowledgeGraph({ sessionId }: { sessionId: string }) {
         })
         childrenLinks.forEach(l => {
           const targetId = endpointId(l.target)
-          const targetNode = graphData.nodes.find(n => n.id === targetId) as StyledNode
+          const targetNode = nodes.find(n => n.id === targetId) as StyledNode
           if (targetNode) queue.push(targetNode)
         })
       }
     }
 
     return {
-      nodes: graphData.nodes.filter(n => visibleNodes.has(n.id)) as StyledNode[],
+      nodes: nodes.filter(n => visibleNodes.has(n.id)) as StyledNode[],
       links: graphLinks.filter(l => {
         const sourceId = endpointId(l.source)
         const targetId = endpointId(l.target)
@@ -144,16 +143,18 @@ export function KnowledgeGraph({ sessionId }: { sessionId: string }) {
     }
   }, [graphData, expandedNodes])
 
+  const beginTask = useTaskSignal()
   const handleGenerate = async () => {
     if (!sessionId) return
+    const signal = beginTask()
     setGenerating(true)
     try {
       getFact(sessionId).then(res => setFact(res.fact)).catch(() => {})
-      const { generateGraph } = await import('../../lib/api')
-      const data = await generateGraph(sessionId)
-      setGraphData(data)
+      const data = await generateGraph(sessionId, signal)
+      showGraph(data)
     } catch (e) {
-      console.error(e)
+      if (signal.aborted) return
+      toast.error(errorMessage(e, 'Could not generate the mind map'))
     } finally {
       setGenerating(false)
     }

@@ -1,23 +1,22 @@
-from flask import Blueprint, jsonify, request
-from routes.store import session_store
+from flask import Blueprint, jsonify
 
-notes_bp = Blueprint('notes', __name__)
+from routes.common import start_generation
+from utils.auth import owned_session
+from utils.limiter import generate_limit, limiter
 
-@notes_bp.route('/notes/<session_id>', methods=['GET'])
-def get_notes(session_id):
-    if session_id not in session_store:
-        return jsonify({"error": "not_found"}), 404
-        
-    notes = session_store[session_id].get("notes")
-    if not notes:
-        return jsonify({"points": []})
-    return jsonify(notes)
+notes_bp = Blueprint("notes", __name__)
 
-@notes_bp.route('/notes/generate/<session_id>', methods=['POST'])
-def generate_notes(session_id):
-    if session_id not in session_store:
-        return jsonify({"error": "not_found"}), 404
 
+@notes_bp.route("/notes/<session_id>", methods=["GET"])
+@owned_session
+def get_notes(session):
+    return jsonify(session.get("notes") or {"points": []})
+
+
+@notes_bp.route("/notes/generate/<session_id>", methods=["POST"])
+@limiter.limit(generate_limit)
+@owned_session
+def generate_notes(session):
     from tasks import generate_notes_task
-    task = generate_notes_task.delay(session_id)
-    return jsonify({"task_id": task.id, "status": "processing"}), 202
+
+    return start_generation(generate_notes_task, session, "notes")

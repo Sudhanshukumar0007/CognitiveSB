@@ -1,152 +1,175 @@
+"""Background jobs (ingestion and AI generation).
+
+Each job writes only the session keys it owns via db.update_session_fields, which
+merges atomically under a write lock (DATA-02). Transient LLM errors are retried
+with exponential backoff (REL-04). Failures are raised normally so Celery stores
+a well-formed FAILURE state (the old update_state(FAILURE)+raise pattern produced
+malformed task metadata).
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
 import os
-from datetime import datetime
+import random
+import uuid
+
+import db
 from celery_app import celery
-from routes.store import session_store
+from config import get_settings
+from llm.errors import is_transient
+
+log = logging.getLogger(__name__)
+
+MAX_LLM_RETRIES = 4
+LLM_TASK_OPTIONS = dict(bind=True, max_retries=MAX_LLM_RETRIES)
 
 
-@celery.task(bind=True)
-def process_upload(self, session_id, filepath, title, original_filename, is_youtube=False, youtube_url=None):
+def retry_transient(fn):
+    """Retry on rate limits / provider outages from ANY configured provider (Groq,
+    Bedrock, ...) with exponential backoff + jitter; fail fast on everything else."""
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as exc:
+            if is_transient(exc) and self.request.retries < MAX_LLM_RETRIES:
+                countdown = min(120, 5 * 2**self.request.retries) + random.uniform(0, 3)  # noqa: S311
+                log.warning(
+                    "transient LLM error in %s, retry %s in %.0fs", fn.__name__, self.request.retries + 1, countdown
+                )
+                raise self.retry(exc=exc, countdown=countdown) from exc
+            raise
+
+    return wrapper
+
+
+def _require_ready_text(session_id: str) -> tuple[dict, str]:
+    session = db.get_session(session_id)
+    if session is None:
+        raise KeyError(f"session {session_id} not found")
+    full_text = (session.get("full_text") or "").strip()
+    if not full_text:
+        raise ValueError("This session has no extracted text yet")
+    return session, full_text
+
+
+@celery.task(bind=True, max_retries=0)
+def process_upload(
+    self, session_id: str, file_path: str | None = None, youtube_url: str | None = None, display_name: str | None = None
+) -> dict:
+    """Extract text, build the session's vector index and mark the session ready."""
+    from loaders.loader_manager import load_source
+    from processing.chunker import Chunker
+    from retrieval import vector_store
+
     try:
-        from loaders.loader_manager import LoaderManager
-        from loaders.youtube_loader import YoutubeLoader
-        from processing.chunker import Chunker
-        from processing.embedder import Embedder
-        from retrieval.vector_store import VectorStore
-
-        if is_youtube:
-            loader = YoutubeLoader(youtube_url)
-            documents = loader.load()  # no args — URL already passed to __init__
-        else:
-            loader = LoaderManager()
-            documents = loader.load(filepath)
-
-        chunker = Chunker()
-        chunks = chunker.split(documents)
-
+        existing = db.get_session(session_id)
+        if existing is None:
+            return {"status": "deleted"}
+        if existing.get("status") == "ready":
+            return {"status": "ready", "session_id": session_id, "chunk_count": existing.get("chunk_count")}
+        documents = load_source(file_path=file_path, youtube_url=youtube_url, display_name=display_name)
+        chunks = Chunker().split(documents)
         for chunk in chunks:
             chunk.metadata["session_id"] = session_id
-
-        embedder = Embedder()
-        vector_store = VectorStore()
-        vector_store.add(embedder.model, chunks)
-        vector_store.save()
-
-        full_text = "\n\n".join(doc.page_content for doc in chunks)
-
-        session_store[session_id] = {
-            "id": session_id,
-            "title": title,
-            "original_filename": original_filename,
-            "created_at": datetime.now().isoformat(),
-            "chunk_count": len(chunks),
-            "full_text": full_text,
-            "graph": None,
-            "notes": None,
-            "flashcards": None,
-            "quiz": None,
-        }
-
-        return {"status": "ready", "session_id": session_id, "chunk_count": len(chunks)}
-
-    except Exception as e:
-        self.update_state(state="FAILURE", meta={"error": str(e)})
+        chunk_count = vector_store.build_session_index(session_id, chunks)
+        full_text = "\n\n".join(doc.page_content for doc in documents)
+        db.update_session_fields(
+            session_id, {"chunk_count": chunk_count, "error": None}, text=full_text, status="ready"
+        )
+        log.info("session %s ingested: %s chunks", session_id, chunk_count)
+        return {"status": "ready", "session_id": session_id, "chunk_count": chunk_count}
+    except Exception as exc:
+        # Loader ValueErrors carry user-facing messages; anything else stays generic.
+        message = str(exc) if isinstance(exc, ValueError) else "Processing failed. Please try again."
+        log.exception("ingestion failed for session %s", session_id)
+        try:
+            db.update_session_fields(session_id, {"error": message}, status="failed")
+        except KeyError:
+            vector_store.delete_session_index(session_id)  # deleted while indexing
         raise
+    finally:
+        # REL-03: the source file is only needed for ingestion; never keep user uploads around.
+        if file_path:
+            try:
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log.warning("could not remove upload %s", file_path, exc_info=True)
 
 
-@celery.task(bind=True)
-def generate_graph_task(self, session_id):
-    try:
-        from processing.graph_extractor import extract_knowledge_graph
-        from processing.chunker import Chunker
-        from langchain_core.documents import Document
+@celery.task(**LLM_TASK_OPTIONS)
+@retry_transient
+def generate_graph_task(self, session_id: str) -> dict:
+    from processing.graph_extractor import extract_knowledge_graph
 
-        session_data = session_store.get(session_id)
-        if not session_data:
-            raise KeyError(f"Session {session_id} not found")
-
-        full_text = session_data.get("full_text", "")
-        if not full_text:
-            raise ValueError("No text found for session")
-
-        chunks = Chunker().split([Document(page_content=full_text)])
-        graph_data = extract_knowledge_graph(chunks)
-
-        if "edges" in graph_data:
-            graph_data["links"] = graph_data.pop("edges")
-
-        session_data["graph"] = graph_data
-        session_store[session_id] = session_data
-
-        return graph_data
-
-    except Exception as e:
-        self.update_state(state="FAILURE", meta={"error": str(e)})
-        raise
+    _, full_text = _require_ready_text(session_id)
+    graph = extract_knowledge_graph(full_text)
+    db.update_session_fields(session_id, {"graph": graph})
+    return graph
 
 
-@celery.task(bind=True)
-def generate_notes_task(self, session_id):
-    try:
-        from llm.generator import Generator
-        from agents.prompts import NOTES_PROMPT
-        from utils.json_helper import extract_json
+@celery.task(**LLM_TASK_OPTIONS)
+@retry_transient
+def generate_notes_task(self, session_id: str) -> dict:
+    from agents.prompts import notes_prompt
+    from agents.schemas import Notes
+    from llm.generator import Generator
+    from processing.context import sample_text
 
-        session_data = session_store.get(session_id)
-        if not session_data:
-            raise KeyError(f"Session {session_id} not found")
-
-        full_text = session_data.get("full_text", "")[:6000]
-        if not full_text:
-            raise ValueError("No text found for session")
-
-        generator = Generator(json_mode=True)
-        res = generator.chain.invoke({"context": full_text, "question": NOTES_PROMPT})
-        notes = extract_json(res)
-
-        if notes:
-            session_data["notes"] = notes
-            session_store[session_id] = session_data
-
-        return notes or {"points": []}
-
-    except Exception as e:
-        self.update_state(state="FAILURE", meta={"error": str(e)})
-        raise
+    _, full_text = _require_ready_text(session_id)
+    context = sample_text(full_text, get_settings().generation_context_chars)
+    notes = Generator(json_mode=True, purpose="notes").structured(context, notes_prompt(), Notes).model_dump()
+    db.update_session_fields(session_id, {"notes": notes})
+    return notes
 
 
-@celery.task(bind=True)
-def generate_flashcards_task(self, session_id):
-    try:
-        from llm.generator import Generator
-        from agents.prompts import FLASHCARD_GENERATION_PROMPT
-        from utils.json_helper import extract_json
-        from db import upsert_card_schedule, upsert_flashcard_progress
+@celery.task(**LLM_TASK_OPTIONS)
+@retry_transient
+def generate_flashcards_task(self, session_id: str) -> dict:
+    from agents.prompts import flashcards_prompt
+    from agents.schemas import FlashcardDeck
+    from llm.generator import Generator
+    from processing.context import sample_text
 
-        session_data = session_store.get(session_id)
-        if not session_data:
-            raise KeyError(f"Session {session_id} not found")
+    _, full_text = _require_ready_text(session_id)
+    context = sample_text(full_text, get_settings().generation_context_chars)
+    deck = Generator(json_mode=True, purpose="flashcards").structured(context, flashcards_prompt(10), FlashcardDeck)
 
-        full_text = session_data.get("full_text", "")[:6000]
-        if not full_text:
-            raise ValueError("No text found for session")
+    now = db.utcnow_iso()
+    cards = []
+    for card in deck.cards:
+        # DATA-01: ids are unique, and the schedule is keyed by (session_id, id).
+        cards.append({**card.model_dump(), "id": f"c_{uuid.uuid4().hex[:12]}", "mastery": 0, "next_review": now})
+    flashcards = {"cards": cards}
+    db.update_session_fields(session_id, {"flashcards": flashcards})
+    db.replace_card_schedule(session_id, cards)
+    db.upsert_flashcard_progress(session_id, len(cards), 0)
+    return flashcards
 
-        generator = Generator(json_mode=True)
-        res = generator.chain.invoke({"context": full_text, "question": FLASHCARD_GENERATION_PROMPT})
-        flashcards = extract_json(res)
 
-        if flashcards:
-            for i, c in enumerate(flashcards.get("cards", [])):
-                c["id"] = f"card_{i}"
-                c["mastery"] = 0
-                c["next_review"] = datetime.now().isoformat()
-                upsert_card_schedule(session_id, c["id"], c.get("front", ""), c["next_review"])
+@celery.task(**LLM_TASK_OPTIONS)
+@retry_transient
+def generate_quiz_task(self, session_id: str, difficulty: str = "medium", count: int = 5) -> dict:
+    """ARCH-06: quiz generation runs on the worker like every other generator."""
+    from agents.prompts import mcq_prompt, short_answer_prompt
+    from agents.schemas import MCQSet, ShortAnswerSet
+    from llm.generator import Generator
+    from processing.context import sample_text
 
-            session_data["flashcards"] = flashcards
-            session_store[session_id] = session_data
-            upsert_flashcard_progress(session_id, len(flashcards.get("cards", [])), 0)
-
-        return flashcards or {"cards": []}
-
-    except Exception as e:
-        self.update_state(state="FAILURE", meta={"error": str(e)})
-        raise
+    _, full_text = _require_ready_text(session_id)
+    context = sample_text(full_text, get_settings().generation_context_chars)
+    generator = Generator(json_mode=True, purpose="quiz")
+    mcq = generator.structured(context, mcq_prompt(count, difficulty), MCQSet)
+    short = generator.structured(context, short_answer_prompt(3, difficulty), ShortAnswerSet)
+    quiz = {
+        "difficulty": difficulty,
+        "mcq": [{**q.model_dump(), "id": f"mcq_{i}"} for i, q in enumerate(mcq.mcq)],
+        "short_answer": [{**q.model_dump(), "id": f"sa_{i}"} for i, q in enumerate(short.short_answer)],
+    }
+    db.update_session_fields(session_id, {"quiz": quiz})
+    return quiz

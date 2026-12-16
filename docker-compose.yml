@@ -1,0 +1,92 @@
+# Production-style stack on a single host:
+#   web (nginx + built SPA)  ->  api (gunicorn)  ->  redis  <-  worker (celery)
+#
+#   cp .env.sample .env          # fill in secrets
+#   docker compose up -d --build
+#
+# The api and worker share the `data` volume (SQLite, per-session vector indexes,
+# in-flight uploads). That works on ONE host. To scale across hosts, move to
+# Postgres + pgvector + object storage (see fixes.md, ARCH-01).
+
+x-app: &app
+  image: ${APP_IMAGE:-shadowbyte-api:local}
+  pull_policy: never
+  env_file: ${APP_ENV_FILE:-.env}
+  environment:
+    APP_ENV: production
+    DATABASE_PATH: /data/db/shadowbyte.db
+    UPLOAD_DIR: /data/uploads
+    VECTOR_STORE_DIR: /data/vectors
+    WEB_CONCURRENCY: "${WEB_CONCURRENCY:-1}"
+    OMP_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    TOKENIZERS_PARALLELISM: "false"
+    REDIS_URL: redis://redis:6379/0
+    RATE_LIMIT_STORAGE_URI: redis://redis:6379/1
+    TRUSTED_PROXY_HOPS: "1"
+    EAGER_TASKS: "false"
+  volumes:
+    - data:/data
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # Release step: apply DB migrations once before the app starts (DEP-07).
+  migrate:
+    <<: *app
+    command: ["python", "-m", "db", "migrate"]
+    restart: "no"
+    healthcheck: { disable: true }
+
+  api:
+    <<: *app
+    build:
+      context: .
+      args:
+        EMBED_PROVIDER: ${EMBED_PROVIDER:-huggingface}
+        EMBED_MODEL: ${EMBED_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+    depends_on:
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    expose: ["8000"]
+
+  worker:
+    <<: *app
+    stop_grace_period: 16m
+    command: ["python", "-m", "celery", "-A", "celery_app.celery", "worker", "--loglevel=INFO", "--pool=prefork", "--concurrency=${CELERY_CONCURRENCY:-1}"]
+    depends_on:
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "celery", "-A", "celery_app.celery", "inspect", "ping", "--timeout", "5"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:?Set VITE_SUPABASE_URL}
+        VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:?Set the Supabase publishable or anon key}
+        VITE_ENABLE_GOOGLE_AUTH: ${VITE_ENABLE_GOOGLE_AUTH:-false}
+    depends_on:
+      api: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:80"
+    restart: unless-stopped
+
+volumes:
+  data:
+  redis-data:

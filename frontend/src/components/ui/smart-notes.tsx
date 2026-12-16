@@ -1,5 +1,7 @@
+import { useTaskSignal } from '../../hooks/useTaskSignal'
 import { useState, useEffect } from 'react'
-import { getNotes, generateNotes, getFact } from '../../lib/api'
+import { getNotes, generateNotes, getFact, errorMessage } from '../../lib/api'
+import { toast } from 'sonner'
 import { Loader2, FileText, ChevronRight, X } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
 
@@ -19,7 +21,6 @@ export function SmartNotes({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!sessionId) return
-    setLoading(true)
     getNotes(sessionId)
       .then(data => {
         // Handle array or object wrapper
@@ -30,16 +31,19 @@ export function SmartNotes({ sessionId }: { sessionId: string }) {
       .catch(() => setLoading(false))
   }, [sessionId])
 
+  const beginTask = useTaskSignal()
   const handleGenerate = async () => {
     if (!sessionId) return
+    const signal = beginTask()
     setGenerating(true)
     try {
       getFact(sessionId).then(res => setFact(res.fact)).catch(() => {})
-      const data = await generateNotes(sessionId)
+      const data = await generateNotes(sessionId, signal)
       const pts = Array.isArray(data) ? data : data.points || []
       setNotes(pts)
     } catch (e) {
-      console.error(e)
+      if (signal.aborted) return
+      toast.error(errorMessage(e, 'Could not generate notes'))
     } finally {
       setGenerating(false)
     }

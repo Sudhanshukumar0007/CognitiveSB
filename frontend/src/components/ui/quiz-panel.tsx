@@ -1,6 +1,9 @@
+import { useTaskSignal } from '../../hooks/useTaskSignal'
 import { useState, useEffect } from 'react'
 import { getQuiz, generateQuiz, getFact, gradeAnswer } from '../../lib/api'
 import type { GradeResult, MCQ, ShortAnswer } from '../../lib/api'
+import { toast } from 'sonner'
+import { errorMessage } from '../../lib/api'
 import { Loader2, CheckCircle2, XCircle, ChevronRight, HelpCircle, MessageSquare } from 'lucide-react'
 
 export function QuizPanel({ sessionId }: { sessionId: string }) {
@@ -23,7 +26,6 @@ export function QuizPanel({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!sessionId) return
-    setLoading(true)
     getQuiz(sessionId)
       .then(data => {
         setMcq(data.mcq || [])
@@ -33,14 +35,16 @@ export function QuizPanel({ sessionId }: { sessionId: string }) {
       .catch(() => setLoading(false))
   }, [sessionId])
 
+  const beginTask = useTaskSignal()
   const handleGenerate = async () => {
     if (!sessionId) return
+    const signal = beginTask()
     setGenerating(true)
     try {
       // Get fact first to show while generating
       getFact(sessionId).then(res => setFact(res.fact)).catch(() => {})
       
-      const data = await generateQuiz(sessionId, options)
+      const data = await generateQuiz(sessionId, options, signal)
       setMcq(data.mcq || [])
       setSa(data.short_answer || [])
       setCurrentQuestionIndex(0)
@@ -49,7 +53,8 @@ export function QuizPanel({ sessionId }: { sessionId: string }) {
       setGradingResults({})
       setShowHint(false)
     } catch (e) {
-      console.error(e)
+      if (signal.aborted) return
+      toast.error(errorMessage(e, 'Could not generate the quiz'))
     } finally {
       setGenerating(false)
     }
@@ -66,10 +71,10 @@ export function QuizPanel({ sessionId }: { sessionId: string }) {
 
     setGradingQuestionId(question.id)
     try {
-      const result = await gradeAnswer(question.question, answer, question.sample_answer, sessionId)
+      const result = await gradeAnswer(sessionId, question.id, answer)
       setGradingResults(prev => ({ ...prev, [question.id]: result }))
     } catch (e) {
-      console.error(e)
+      toast.error(errorMessage(e, 'Could not grade this answer'))
     } finally {
       setGradingQuestionId(null)
     }
@@ -117,7 +122,7 @@ export function QuizPanel({ sessionId }: { sessionId: string }) {
               min="1" 
               max="20"
               value={options.count}
-              onChange={e => setOptions({...options, count: parseInt(e.target.value)})}
+              onChange={e => setOptions({...options, count: Math.max(1, Math.min(20, parseInt(e.target.value) || 1))})}
               className="w-full p-2 bg-[var(--bg-base)] border border-[var(--border)] rounded-[var(--radius)] text-[var(--text-primary)] outline-none focus:border-[var(--accent-purple)]"
             />
           </div>

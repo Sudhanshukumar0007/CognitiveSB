@@ -1,0 +1,7 @@
+node_modules
+dist
+*.log
+.env*
+
+src/landingBook/assets/
+src/landingBook/**/*.jsx

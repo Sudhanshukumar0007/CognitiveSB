@@ -1,5 +1,7 @@
+import { useTaskSignal } from '../../hooks/useTaskSignal'
 import { useState, useEffect } from 'react'
-import { getFlashcards, generateFlashcards, rateFlashcard, getFact } from '../../lib/api'
+import { getFlashcards, generateFlashcards, rateFlashcard, getFact, errorMessage } from '../../lib/api'
+import { toast } from 'sonner'
 import type { Flashcard } from '../../lib/api'
 import { Loader2, RotateCw, Check, X, SkipForward, BrainCircuit } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -18,7 +20,6 @@ export function FlashcardDecks({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!sessionId) return
-    setLoading(true)
     getFlashcards(sessionId)
       .then(data => {
         setCards(data.cards || [])
@@ -27,22 +28,21 @@ export function FlashcardDecks({ sessionId }: { sessionId: string }) {
       .catch(() => setLoading(false))
   }, [sessionId])
 
-  useEffect(() => {
-    setHintVisible(false)
-  }, [currentIndex])
-
+  const beginTask = useTaskSignal()
   const handleGenerate = async () => {
     if (!sessionId) return
+    const signal = beginTask()
     setGenerating(true)
     try {
       getFact(sessionId).then(res => setFact(res.fact)).catch(() => {})
-      const data = await generateFlashcards(sessionId)
+      const data = await generateFlashcards(sessionId, signal)
       setCards(data.cards || [])
       setCurrentIndex(0)
       setCorrectCount(0)
       setHintVisible(false)
     } catch (e) {
-      console.error(e)
+      if (signal.aborted) return
+      toast.error(errorMessage(e, 'Could not generate flashcards'))
     } finally {
       setGenerating(false)
     }
@@ -67,7 +67,7 @@ export function FlashcardDecks({ sessionId }: { sessionId: string }) {
     try {
       await rateFlashcard(cards[currentIndex].id, sessionId, mastery)
     } catch (e) {
-      console.error(e)
+      toast.error(errorMessage(e, 'Could not save your rating'))
     }
   }
 

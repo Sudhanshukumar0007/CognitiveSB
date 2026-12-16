@@ -1,126 +1,94 @@
-import os
-import json
-import random
+"""Knowledge-graph extraction for one session.
+
+Fixes (see fixes.md):
+* PERF-01: at most GRAPH_MAX_LLM_CALLS calls per document (was one call per
+  800-char chunk -> ~1,000 calls for a textbook).
+* DATA-05: always returns a dict or raises a clear error (never None).
+* DATA-07: mastery starts at 0 instead of a random number shown as real data.
+* DATA-08: no more global knowledge_graph.json shared by every user.
+* REL-06: the job fails if every extraction call fails, instead of reporting
+  success with an empty graph.
+* Extra: edges that reference unknown node ids are dropped (they crash the
+  force-graph renderer in the frontend).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from langchain_groq import ChatGroq
-from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import JsonOutputParser
-from pydantic import BaseModel, Field
-from typing import List
 
-class Node(BaseModel):
-    id: str = Field(description="A unique lowercase snake_case identifier for the node")
-    label: str = Field(description="The display name of the concept")
-    subject: str = Field(description="The general subject area (e.g., Physics, Biology, Strategy)")
+from agents.schemas import KnowledgeGraph
+from config import get_settings
+from llm.generator import Generator
+from processing.context import evenly_spaced_windows
 
-class Edge(BaseModel):
-    source: str = Field(description="The id of the source node")
-    target: str = Field(description="The id of the target node")
-    label: str = Field(description="The relationship between the nodes (e.g., includes, requires, relates to)")
+log = logging.getLogger(__name__)
 
-class KnowledgeGraphSchema(BaseModel):
-    nodes: List[Node] = Field(description="List of key concept nodes")
-    edges: List[Edge] = Field(description="List of relationships between concept nodes")
+WINDOW_CHARS = 6000
 
-def extract_knowledge_graph(chunks, file_path="knowledge_graph.json"):
-    parser = JsonOutputParser(pydantic_object=KnowledgeGraphSchema)
+GRAPH_TASK = """Extract a hierarchical learning route from this part of the material: key concepts as nodes and the relationships between them as edges.
+Start from the most general or fundamental concept (the root) and branch out to its characteristics, types, models, then solutions or specific details.
+Extract up to 10 nodes. Node ids are lowercase snake_case derived from the concept name (e.g. "gradient_descent").
+Every edge's source and target must be ids of nodes you returned.
+Return JSON in this exact shape:
+{"nodes": [{"id": "snake_case_id", "label": "Display Name", "subject": "General subject area"}], "edges": [{"source": "node_id", "target": "node_id", "label": "relationship, e.g. includes, requires"}]}"""
 
-    prompt = PromptTemplate(
-        template="""You are an expert educational graph extractor.
-Given the following text, extract a hierarchical learning route consisting of key concepts as nodes, and relationships between them as edges.
-Structure the graph starting from the most general or fundamental concept (the root), and branch out to its characteristics, types, explaining different models, and then solutions or specific details. This should feel like a clear route from start to finish to learn the topic.
-Extract up to 8 nodes and their corresponding edges from this text chunk.
-Be concise. Ensure output format is strictly JSON following the schema.
-{format_instructions}
+_ID_CLEAN = re.compile(r"[^a-z0-9_]+")
 
-Text:
-{text}
-""",
-        input_variables=["text"],
-        partial_variables={"format_instructions": parser.get_format_instructions()},
+
+def _norm_id(value: str) -> str:
+    return _ID_CLEAN.sub("_", value.strip().lower()).strip("_")[:80]
+
+
+class GraphExtractionError(RuntimeError):
+    pass
+
+
+def extract_knowledge_graph(full_text: str) -> dict:
+    settings = get_settings()
+    max_calls = max(1, settings.graph_max_llm_calls)
+    windows = evenly_spaced_windows(full_text, budget=WINDOW_CHARS * max_calls, windows=max_calls)
+    if not windows:
+        raise GraphExtractionError("No text available to build a graph from")
+    # Short documents: split sequentially instead of sending one tiny window per call.
+    if len(windows) == 1 and len(windows[0]) > WINDOW_CHARS:
+        text = windows[0]
+        windows = [text[i : i + WINDOW_CHARS] for i in range(0, len(text), WINDOW_CHARS)][:max_calls]
+
+    generator = Generator(json_mode=True, purpose="graph", max_tokens=1500)
+    nodes: dict[str, dict] = {}
+    edges: list[dict] = []
+    failures = 0
+
+    with ThreadPoolExecutor(max_workers=min(4, len(windows))) as pool:
+        futures = [pool.submit(generator.structured, window, GRAPH_TASK, KnowledgeGraph) for window in windows]
+        for future in as_completed(futures):
+            try:
+                partial: KnowledgeGraph = future.result()
+            except Exception:
+                failures += 1
+                log.exception("graph extraction window failed")
+                continue
+            for node in partial.nodes:
+                node_id = _norm_id(node.id) or _norm_id(node.label)
+                if node_id and node_id not in nodes:
+                    nodes[node_id] = {"id": node_id, "label": node.label, "subject": node.subject, "mastery": 0}
+            for edge in partial.edges:
+                edges.append({"source": _norm_id(edge.source), "target": _norm_id(edge.target), "label": edge.label})
+
+    if failures == len(windows):
+        raise GraphExtractionError("Graph extraction failed for every part of the document")
+
+    seen: set[tuple[str, str]] = set()
+    links = []
+    for edge in edges:
+        key = (edge["source"], edge["target"])
+        if edge["source"] in nodes and edge["target"] in nodes and edge["source"] != edge["target"] and key not in seen:
+            seen.add(key)
+            links.append(edge)
+
+    log.info(
+        "graph extracted: %s nodes, %s links, %s/%s windows failed", len(nodes), len(links), failures, len(windows)
     )
-    
-    groq_api_key = os.environ.get("GROQ_API_KEY")
-    if not groq_api_key:
-        print("Warning: GROQ_API_KEY not found. Skipping graph extraction.")
-        return
-        
-    model = ChatGroq(
-        model_name="llama-3.1-8b-instant",
-        temperature=0.1,
-        max_tokens=1024,
-        api_key=groq_api_key,
-        model_kwargs={"response_format": {"type": "json_object"}}
-    )
-    
-    chain = prompt | model | parser
-    
-    try:
-        def process_chunk(chunk):
-            return chain.invoke({"text": chunk.page_content[:1200]})
-
-        all_nodes = {}
-        all_edges = []
-        worker_count = min(8, max(1, len(chunks)))
-        with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            futures = [pool.submit(process_chunk, chunk) for chunk in chunks]
-            for future in as_completed(futures):
-                try:
-                    partial_graph = future.result()
-                except Exception as exc:
-                    print(f"Chunk graph extraction failed: {exc}")
-                    continue
-                for node in partial_graph.get("nodes", []):
-                    all_nodes[node["id"]] = node
-                all_edges.extend(partial_graph.get("edges", []))
-
-        seen_edges = set()
-        unique_edges = []
-        for edge in all_edges:
-            key = (edge.get("source"), edge.get("target"))
-            if key not in seen_edges:
-                seen_edges.add(key)
-                unique_edges.append(edge)
-
-        new_graph = {"nodes": list(all_nodes.values()), "edges": unique_edges}
-        
-        # Give them random mastery 0-100 just for UI
-        for node in new_graph.get("nodes", []):
-            if "mastery" not in node:
-                node["mastery"] = random.randint(0, 50)
-                
-        # Merge with existing
-        merge_graph(file_path, new_graph)
-        print("Successfully extracted and merged knowledge graph.")
-        return new_graph
-    except Exception as e:
-        print(f"Error extracting knowledge graph: {e}")
-        return {"nodes": [], "edges": []}
-
-def merge_graph(file_path, new_graph):
-    # Load existing
-    existing = {"nodes": [], "edges": []}
-    if os.path.exists(file_path):
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                existing = json.load(f)
-        except Exception:
-            pass
-            
-    # Merge nodes
-    existing_node_ids = {n["id"] for n in existing.get("nodes", [])}
-    for n in new_graph.get("nodes", []):
-        if n["id"] not in existing_node_ids:
-            existing.setdefault("nodes", []).append(n)
-            existing_node_ids.add(n["id"])
-            
-    # Merge edges
-    existing_edges = {(e["source"], e["target"]) for e in existing.get("edges", [])}
-    for e in new_graph.get("edges", []):
-        if (e["source"], e["target"]) not in existing_edges:
-            existing.setdefault("edges", []).append(e)
-            existing_edges.add((e["source"], e["target"]))
-            
-    # Save
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=4)
+    return {"nodes": list(nodes.values()), "links": links}

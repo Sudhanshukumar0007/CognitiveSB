@@ -1,63 +1,98 @@
+from __future__ import annotations
+
+import logging
 import os
 import uuid
-from flask import Blueprint, request, jsonify
-from werkzeug.utils import secure_filename
+from pathlib import Path
 
-upload_bp = Blueprint('upload', __name__)
+from flask import Blueprint, jsonify, request
 
-ALLOWED_EXTENSIONS = {'pdf', 'docx', 'txt', 'pptx'}
-MAX_FILE_SIZE = 50 * 1024 * 1024  # 50MB
+import db
+from config import get_settings
+from loaders.file_loader import SUPPORTED_EXTENSIONS, extension_of, has_valid_signature
+from loaders.youtube_loader import extract_video_id
+from utils.auth import current_user_id
+from utils.limiter import limiter, upload_limit
+from utils.task_runner import QueueUnavailable, enqueue
 
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+log = logging.getLogger(__name__)
+upload_bp = Blueprint("upload", __name__)
 
-@upload_bp.route('/upload', methods=['POST'])
-def upload():
+
+def _error(message: str, status: int = 400):
+    return jsonify({"error": "upload_failed", "message": message}), status
+
+
+def _start_ingestion(session_id: str, user_id: str, title: str, **task_kwargs):
+    from tasks import process_upload
+
     try:
-        from tasks import process_upload
+        task_id, result = enqueue(
+            process_upload,
+            user_id=user_id,
+            session_id=session_id,
+            kind="upload",
+            kwargs={"session_id": session_id, **task_kwargs},
+        )
+    except QueueUnavailable:
+        if task_kwargs.get("file_path"):
+            Path(task_kwargs["file_path"]).unlink(missing_ok=True)
+        db.delete_session(session_id)
+        raise
+    except ValueError as exc:  # inline dev mode: user-facing loader error
+        return _error(str(exc), 422)
+    body = {"session_id": session_id, "task_id": task_id, "title": title, "status": "ready" if result else "processing"}
+    if result:
+        body["chunk_count"] = result.get("chunk_count", 0)
+    return jsonify(body), 200 if result else 202
+
+
+@upload_bp.route("/upload", methods=["POST"])
+@limiter.limit(upload_limit)
+def upload():
+    user_id = current_user_id()
+    settings = get_settings()
+
+    if "file" in request.files:
+        file = request.files["file"]
+        original_filename = (file.filename or "").strip()
+        if not original_filename:
+            return _error("No selected file")
+        ext = extension_of(original_filename)
+        if ext not in SUPPORTED_EXTENSIONS:
+            return _error("Invalid file type. Allowed: PDF, DOCX, PPTX, TXT")
+        head = file.stream.read(8)
+        file.stream.seek(0)
+        if not has_valid_signature(ext, head):
+            return _error("The file content does not match its extension")
 
         session_id = str(uuid.uuid4())
-        os.makedirs('uploads', exist_ok=True)
+        os.makedirs(settings.upload_dir, exist_ok=True)
+        # The stored name is <uuid>.<ext>: the user-supplied filename never touches the filesystem.
+        file_path = os.path.join(settings.upload_dir, f"{session_id}.{ext}")
+        try:
+            file.save(file_path)
+            if os.path.getsize(file_path) > settings.max_upload_bytes:
+                Path(file_path).unlink(missing_ok=True)
+                return _error(f"File too large (max {settings.max_upload_mb} MB)", 413)
+            db.create_session(session_id, user_id, original_filename, original_filename, source="file")
+        except Exception:
+            Path(file_path).unlink(missing_ok=True)
+            raise
+        return _start_ingestion(
+            session_id, user_id, original_filename, file_path=file_path, display_name=original_filename
+        )
 
-        if 'file' in request.files:
-            file = request.files['file']
-            if file.filename == '':
-                return jsonify({"error": "upload_failed", "message": "No selected file"}), 400
-            if not allowed_file(file.filename):
-                return jsonify({"error": "upload_failed", "message": "Invalid file type"}), 400
+    payload = request.get_json(silent=True) or {}
+    if isinstance(payload, dict) and isinstance(payload.get("youtube_url"), str):
+        url = payload["youtube_url"]
+        try:
+            video_id = extract_video_id(url)
+        except ValueError:
+            return _error("Invalid YouTube URL")
+        session_id = str(uuid.uuid4())
+        title = f"YouTube video {video_id}"
+        db.create_session(session_id, user_id, title, url, source="youtube")
+        return _start_ingestion(session_id, user_id, title, youtube_url=url)
 
-            file.seek(0, os.SEEK_END)
-            size = file.tell()
-            file.seek(0)
-            if size > MAX_FILE_SIZE:
-                return jsonify({"error": "upload_failed", "message": "File too large"}), 400
-
-            filename = secure_filename(file.filename)
-            original_filename = file.filename
-            filepath = os.path.join('uploads', filename)
-            file.save(filepath)
-            title = filename
-
-            task = process_upload.delay(session_id, filepath, title, original_filename)
-
-        elif request.is_json and 'youtube_url' in request.json:
-            url = request.json['youtube_url']
-            if "youtube.com/watch" not in url and "youtu.be/" not in url:
-                return jsonify({"error": "upload_failed", "message": "Invalid YouTube URL"}), 400
-
-            title = f"YouTube Video ({url})"
-            task = process_upload.delay(
-                session_id, None, title, title, is_youtube=True, youtube_url=url
-            )
-        else:
-            return jsonify({"error": "upload_failed", "message": "No file or youtube_url provided"}), 400
-
-        return jsonify({
-            "session_id": session_id,
-            "task_id": task.id,
-            "title": title,
-            "status": "processing"
-        }), 202
-
-    except Exception as e:
-        return jsonify({"error": "upload_failed", "message": str(e)}), 400
+    return _error("No file or youtube_url provided")

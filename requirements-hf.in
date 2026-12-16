@@ -1,0 +1,5 @@
+# Optional: only needed when EMBED_PROVIDER=huggingface (local embeddings).
+# Install CPU-only torch first to avoid ~2 GB of CUDA wheels:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+langchain-huggingface>=1.2,<2
+sentence-transformers>=5,<7

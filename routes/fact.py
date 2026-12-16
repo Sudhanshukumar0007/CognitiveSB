@@ -1,25 +1,38 @@
+from __future__ import annotations
+
+import logging
+
 from flask import Blueprint, jsonify
-from routes.store import session_store
+
+import db
+from agents.prompts import FACT_PROMPT
 from llm.generator import Generator
+from processing.context import sample_text
+from utils.auth import owned_session
+from utils.limiter import generate_limit, limiter
 
-fact_bp = Blueprint('fact', __name__)
+log = logging.getLogger(__name__)
+fact_bp = Blueprint("fact", __name__)
 
-@fact_bp.route('/fact/<session_id>', methods=['GET'])
-def get_fact(session_id):
-    if session_id not in session_store:
-        return jsonify({"fact": "Did you know that spaced repetition can dramatically improve long-term memory retention?"})
-        
-    full_text = session_store[session_id].get("full_text", "")
+DEFAULT_FACT = "Active recall is one of the most effective study methods!"
+
+
+@fact_bp.route("/fact/<session_id>", methods=["GET"])
+@limiter.limit(generate_limit)
+@owned_session
+def get_fact(session):
+    # PERF/cost: generated once per session and cached, instead of an LLM call on every wait screen.
+    if session.get("fact"):
+        return jsonify({"fact": session["fact"]})
+    full_text = session.get("full_text") or ""
     if not full_text:
-        return jsonify({"fact": "ShadowByte breaks down complex topics so they're easier to understand!"})
-        
+        return jsonify({"fact": DEFAULT_FACT})
     try:
-        generator = Generator()
-        prompt = "Provide exactly ONE very short, fascinating, obscure fact from this text to keep a student entertained while they wait. Do not include introductory text, just the fact."
-        res = generator.chain.invoke({"context": full_text[:5000], "question": prompt})
-        fact = str(res).strip()
-        if fact.startswith('"') and fact.endswith('"'):
-            fact = fact[1:-1]
-        return jsonify({"fact": fact})
-    except Exception as e:
-        return jsonify({"fact": "Active recall is one of the most effective study methods!"})
+        fact = Generator(purpose="fact", max_tokens=200).text(sample_text(full_text, 5000), FACT_PROMPT)
+        fact = fact.strip().strip('"').strip()
+    except Exception:
+        log.warning("fact generation failed", exc_info=True)
+        return jsonify({"fact": DEFAULT_FACT})
+    if fact:
+        db.update_session_fields(session["id"], {"fact": fact})
+    return jsonify({"fact": fact or DEFAULT_FACT})

@@ -1,6 +1,8 @@
+import type { ChatMode } from '../../lib/api';
+
 export interface ModeSelectorProps {
   mode: string;
-  onChange: (mode: 'socratic' | 'feynman' | 'simple' | 'exam') => void;
+  onChange: (mode: ChatMode) => void;
 }
 
 export function ModeSelector({ mode, onChange }: ModeSelectorProps) {
@@ -10,10 +12,10 @@ export function ModeSelector({ mode, onChange }: ModeSelectorProps) {
       : 'whitespace-nowrap px-4 py-1.5 rounded-full text-sm text-white/40 border border-transparent hover:text-white/60 cursor-pointer transition-colors'
 
   const modes = [
-    { id: 'socratic', label: 'Socratic', description: 'Guides with questions' },
-    { id: 'feynman', label: 'Feynman', description: 'Learn by teaching' },
-    { id: 'simple', label: 'Simple', description: 'Explain like I am 12' },
-    { id: 'exam', label: 'Exam Prep', description: 'High-yield focus' },
+    { id: 'simple', label: 'Simple', description: 'Real-world examples' },
+    { id: 'technical', label: 'Technical', description: 'Advanced terminology' },
+    { id: 'exam', label: 'Exam Prep', description: 'Question-answer revision' },
+    { id: 'teachback', label: 'Teach Back', description: 'Explain and get feedback' },
   ] as const;
 
   return (

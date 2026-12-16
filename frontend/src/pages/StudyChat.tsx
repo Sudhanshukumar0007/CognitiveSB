@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, Navigate } from 'react-router-dom'
+import { ErrorBoundary } from '../components/ErrorBoundary'
 import { ChatSidebar } from '../components/ui/chat-sidebar'
 import { ChatInterface } from '../components/ui/bolt-style-chat'
 import { SmartNotes } from '../components/ui/smart-notes'
@@ -10,14 +11,11 @@ import { FileText, Sparkles, Layers, Share2, Menu } from 'lucide-react'
 
 export function StudyChat() {
   const { sessionId } = useParams<{ sessionId: string }>()
-  const navigate = useNavigate()
   const [activeTab, setActiveTab] = useState<'notes'|'quiz'|'flashcards'|'graph'>('notes')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
-  if (!sessionId) {
-    navigate('/')
-    return null
-  }
+  // FE-05: redirect declaratively; calling navigate() during render is a React anti-pattern.
+  if (!sessionId) return <Navigate to="/dashboard" replace />
 
   const tabs = [
     { id: 'notes', label: 'Notes', icon: FileText },
@@ -47,7 +45,7 @@ export function StudyChat() {
         
         {/* Mobile Header */}
         <div className="md:hidden flex items-center justify-between p-4 border-b border-[var(--border)] bg-[var(--bg-elevated)] shrink-0">
-           <button onClick={() => setMobileMenuOpen(true)} className="p-2 -ml-2 text-[var(--text-secondary)] hover:text-white">
+           <button onClick={() => setMobileMenuOpen(true)} aria-label="Open sessions menu" className="p-2 -ml-2 text-[var(--text-secondary)] hover:text-white">
              <Menu size={20} />
            </button>
            <div className="font-bold">Shadow<span className="text-[var(--accent-purple)]">Byte</span></div>
@@ -59,7 +57,9 @@ export function StudyChat() {
           
           {/* Chat Column (Left) */}
           <div className="flex-1 flex flex-col h-full min-w-0">
-            <ChatInterface sessionId={sessionId} />
+            <ErrorBoundary inline label="the chat">
+              <ChatInterface key={sessionId} sessionId={sessionId} />
+            </ErrorBoundary>
           </div>
 
           {/* Tools Column (Right) */}
@@ -89,10 +89,12 @@ export function StudyChat() {
 
             {/* Tab Content */}
             <div className="flex-1 overflow-y-auto p-4 smooth-scroll">
-              {activeTab === 'notes' && <SmartNotes sessionId={sessionId} />}
-              {activeTab === 'quiz' && <QuizPanel sessionId={sessionId} />}
-              {activeTab === 'flashcards' && <FlashcardDecks sessionId={sessionId} />}
-              {activeTab === 'graph' && <div className="h-[600px] w-full"><KnowledgeGraph sessionId={sessionId} /></div>}
+              <ErrorBoundary inline key={`${sessionId}-${activeTab}`} label={`the ${activeTab}`}>
+                {activeTab === 'notes' && <SmartNotes sessionId={sessionId} />}
+                {activeTab === 'quiz' && <QuizPanel sessionId={sessionId} />}
+                {activeTab === 'flashcards' && <FlashcardDecks sessionId={sessionId} />}
+                {activeTab === 'graph' && <div className="h-[600px] w-full"><KnowledgeGraph sessionId={sessionId} /></div>}
+              </ErrorBoundary>
             </div>
 
           </div>

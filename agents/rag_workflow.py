@@ -1,91 +1,113 @@
-import os
-from datetime import datetime, timezone
-from typing import Generator
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
-from retrieval.vector_store import VectorStore
-from processing.embedder import Embedder
-from db import get_history, save_message
-from agents.prompts import (
-    SOCRATIC_SYSTEM,
-    FEYNMAN_SYSTEM,
-    SIMPLE_SYSTEM,
-    EXAM_PREP_SYSTEM
+"""Retrieval-augmented chat over a single study session."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator
+
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+
+import db
+from agents.prompts import CHAT_MODES, SIMPLE_SYSTEM
+from llm.factory import chat_model
+from processing.context import sample_text
+from retrieval import vector_store
+
+log = logging.getLogger(__name__)
+
+# DATA-03: history is injected as message *objects* through MessagesPlaceholder.
+# The old code put past messages into from_messages() as template strings, so any
+# earlier message containing "{" or "}" (code, JSON, LaTeX) made every following
+# chat in that session fail with "missing variables".
+_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", "{system_prompt}"),
+        MessagesPlaceholder("history"),
+        ("human", "<material>\n{context}\n</material>\n\n{message}"),
+    ]
 )
 
+FALLBACK_CONTEXT_CHARS = 8000
+
+
+def _to_messages(history: list[dict[str, str]]) -> list[BaseMessage]:
+    messages: list[BaseMessage] = []
+    for item in history:
+        if item["role"] == "user":
+            messages.append(HumanMessage(content=item["content"]))
+        elif item["role"] == "assistant":
+            messages.append(AIMessage(content=item["content"]))
+    return messages
+
+
 class RagWorkflow:
-    def __init__(self):
-        self.groq_api_key = os.environ.get("GROQ_API_KEY")
-        self.model = ChatGroq(
-            model_name="llama-3.1-8b-instant",
-            temperature=0.3,
-            max_tokens=1024,
-            api_key=self.groq_api_key,
-            streaming=True
-        )
-        self.embedder = Embedder()
-        # Ensure we use the index.faiss path structure correctly
-        self.vector_store = VectorStore(index_path="vector_store")
+    def __init__(self) -> None:
+        self.model = chat_model(purpose="chat", temperature=0.3, max_tokens=1024, streaming=True)
+        self.chain = _PROMPT | self.model
 
-    def _get_system_prompt(self, mode: str) -> str:
-        if mode == "socratic":
-            return SOCRATIC_SYSTEM
-        elif mode == "feynman":
-            return FEYNMAN_SYSTEM
-        elif mode == "simple":
-            return SIMPLE_SYSTEM
-        elif mode == "exam":
-            return EXAM_PREP_SYSTEM
-        else:
-            return "You are a helpful AI study companion. Be clear, concise, and accurate."
-
-    def run(self, message: str, session_id: str, mode: str) -> Generator[dict, None, None]:
-        # Node 1: Retrieve
-        # Normally session_id would be used to filter or isolate search, 
-        # but FAISS doesn't easily filter by metadata in all LangChain versions unless set up.
-        # Here we just search the vector store directly with metadata filtering if possible.
+    @staticmethod
+    def _retrieve(session: dict, message: str) -> list[Document]:
+        session_id = session["id"]
         try:
-            # We fetch more docs and rerank/filter by session_id if needed, or assume global store for now
-            # as per standard simplified setup, if filtering by session_id isn't explicitly supported in existing code.
-            # We'll fetch top 5.
-            docs = self.vector_store.search(message, k=5, session_id=session_id)
-            context = "\n\n".join(doc.page_content for doc in docs)
+            docs = vector_store.search(session_id, message, k=6)
         except Exception:
+            log.exception("vector search failed for session %s", session_id)
             docs = []
-            context = ""
+        if docs:
+            return docs
+        full_text = (session.get("full_text") or "").strip()
+        if not full_text:
+            return []
+        return [
+            Document(
+                page_content=sample_text(full_text, FALLBACK_CONTEXT_CHARS),
+                metadata={"source": session.get("original_filename", "uploaded material"), "fallback": True},
+            )
+        ]
 
-        # Node 2 & 3: Generate
-        system_prompt = self._get_system_prompt(mode)
-        history = get_history(session_id, limit=6) if session_id else []
-        
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", system_prompt + "\n\nContext:\n{context}"),
-            *[(item["role"], item["content"]) for item in history if item["role"] in {"user", "assistant"}],
-            ("user", "{message}")
-        ])
+    def run(self, message: str, session: dict, mode: str) -> Iterator[dict]:
+        session_id = session["id"]
+        docs = self._retrieve(session, message)
+        if not docs:
+            yield {
+                "type": "token",
+                "data": "I could not find any uploaded material for this chat. Please upload the right file and try again.",
+            }
+            yield {"type": "citations", "data": []}
+            return
 
-        chain = prompt | self.model
+        context = "\n\n---\n\n".join(doc.page_content for doc in docs)
+        history = _to_messages(db.get_history(session_id, limit=6))
+        inputs = {
+            "system_prompt": CHAT_MODES.get(mode, SIMPLE_SYSTEM),
+            "history": history,
+            "context": context,
+            "message": message,
+        }
 
-        if session_id:
-            save_message(session_id, "user", message, datetime.now(timezone.utc).isoformat())
-
-        # Stream
-        answer_parts = []
-        for chunk in chain.stream({"context": context, "message": message}):
+        answer_parts: list[str] = []
+        for chunk in self.chain.stream(inputs):
             if chunk.content:
                 answer_parts.append(chunk.content)
                 yield {"type": "token", "data": chunk.content}
 
         answer = "".join(answer_parts)
-        if session_id and answer:
-            save_message(session_id, "assistant", answer, datetime.now(timezone.utc).isoformat())
+        # Persist the exchange only once it completed, so a failed stream does not
+        # leave an unanswered user turn in the history.
+        if answer:
+            db.save_message(session_id, "user", message)
+            db.save_message(session_id, "assistant", answer)
 
         citations = []
         for doc in docs:
             meta = doc.metadata or {}
-            citations.append({
-                "text": doc.page_content[:120] + ("..." if len(doc.page_content) > 120 else ""),
-                "page": meta.get("page"),
-                "source": meta.get("source", "document"),
-            })
+            citations.append(
+                {
+                    "text": doc.page_content[:120] + ("..." if len(doc.page_content) > 120 else ""),
+                    "page": meta.get("page"),
+                    "source": meta.get("source", "document"),
+                }
+            )
         yield {"type": "citations", "data": citations}

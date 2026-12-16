@@ -99,7 +99,7 @@ const markdownComponents = {
 }
 
 export function ChatInterface({ sessionId }: { sessionId: string }) {
-  const { messages, isLoading, currentMode, setCurrentMode, sendMessage } = useChat()
+  const { messages, isLoading, historyLoading, currentMode, setCurrentMode, sendMessage } = useChat(sessionId)
   const [input, setInput] = useState('')
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
@@ -115,16 +115,16 @@ export function ChatInterface({ sessionId }: { sessionId: string }) {
     const handleAsk = (e: Event) => {
       const question = e instanceof CustomEvent ? e.detail : undefined
       if (question && !isLoading) {
-        sendMessage(question, sessionId, currentMode)
+        sendMessage(question, currentMode)
       }
     }
     window.addEventListener('shadowbyte:ask', handleAsk)
     return () => window.removeEventListener('shadowbyte:ask', handleAsk)
-  }, [isLoading, sessionId, currentMode, sendMessage])
+  }, [isLoading, currentMode, sendMessage])
 
   const handleSend = () => {
     if (input.trim() && !isLoading) {
-      sendMessage(input, sessionId, currentMode)
+      sendMessage(input, currentMode)
       setInput('')
     }
   }
@@ -139,7 +139,9 @@ export function ChatInterface({ sessionId }: { sessionId: string }) {
 
       {/* Messages Area */}
       <div className="flex-1 overflow-y-auto px-5 pt-6 pb-28 flex flex-col bg-[#141414]">
-        {messages.length === 0 ? (
+        {historyLoading ? (
+          <div className="h-full flex items-center justify-center"><Loader2 className="animate-spin text-[#a78bfa]" aria-label="Loading conversation" /></div>
+        ) : messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-4">
              <div className="w-16 h-16 rounded-full bg-[#231d36] border border-[#3b345c] flex items-center justify-center mb-4">
                <span className="text-[#a78bfa] font-bold text-xl">AI</span>
@@ -215,11 +217,14 @@ export function ChatInterface({ sessionId }: { sessionId: string }) {
               }
             }}
             placeholder="Ask a question about your material..."
+            aria-label="Message"
+            maxLength={4000}
             className="w-full bg-[#252525] border border-[#333333] rounded-xl pl-4 pr-12 py-3.5 text-[15px] text-[#e2e8f0] outline-none focus:border-[#555] transition-colors placeholder:text-[#888]"
             disabled={isLoading}
           />
           <button
             onClick={handleSend}
+            aria-label="Send message"
             disabled={!input.trim() || isLoading}
             className="absolute right-3 w-8 h-8 flex items-center justify-center bg-[#7c5cf7] text-white rounded-full disabled:opacity-50 disabled:cursor-not-allowed hover:opacity-90 transition-opacity"
           >
